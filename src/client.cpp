@@ -15,9 +15,13 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <random>
 
+#include "http/base64.hpp"
 #include "http/internal/tls_stream.hpp"
 #include "http/thread_pool.hpp"
+#include "http/utf8.hpp"
+#include "http/websocket.hpp"
 
 namespace http {
 
@@ -104,6 +108,11 @@ struct Exchange
     bool keepConnection = true;
     bool gotBytes = false;
     bool retried = false;
+    /// A WebSocket handshake: the key sent, and what to call once it is open (or not).
+    bool webSocket = false;
+    std::string webSocketKey;
+    std::size_t maxMessageBytes = 0;
+    ClientWebSocketHandlers webSocketHandlers;
     std::uint64_t timeoutTimer = 0;
     std::uint64_t connectTimer = 0;
     std::unique_ptr<net::FdWatcher> connectWatch;
@@ -151,7 +160,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         }
         const std::string key = keyOf(e->request);
         auto& pool = idle[key];
-        while (!pool.empty()) {
+        while (!pool.empty() && !e->webSocket) {
             std::shared_ptr<Conn> c = pool.back();
             pool.pop_back();
             if (c->idleTimer)
@@ -470,6 +479,11 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                 }
                 pos = next + 2;
             }
+            if (e->webSocket) {
+                e->in.erase(0, end + 4);
+                upgraded(e, std::move(head));
+                return false;
+            }
             if (head.status >= 100 && head.status < 200 && head.status != 101) {
                 // An interim answer (100 Continue): the real one follows.
                 e->in.erase(0, end + 4);
@@ -566,6 +580,313 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             case Exchange::Body::None: break;
         }
         return true;
+    }
+
+    // ---------------------------------------------------------------- WebSockets ---
+
+    struct Socket
+    {
+        std::uint64_t id = 0;
+        std::shared_ptr<Conn> conn;
+        ClientWebSocketHandlers handlers;
+        std::size_t maxMessageBytes = 0;
+        std::string in;        ///< bytes read and not parsed yet
+        std::string message;   ///< the fragments of a message so far
+        bool messageBinary = false;
+        bool inMessage = false;
+        std::string out;       ///< frames queued behind the write in flight
+        std::string writing;   ///< the frames being written
+        bool closeSent = false;
+        bool ended = false;
+        int closeCode = 1005;
+        std::string closeReason;
+        std::uint64_t closeTimer = 0;
+    };
+    std::map<std::uint64_t, std::shared_ptr<Socket>> sockets;
+    std::uint64_t maskState = 0;
+
+    /// Masking keys: xorshift from a seed the system gave (RFC 6455 asks keys a peer cannot guess ahead).
+    std::uint32_t maskKey()
+    {
+        if (maskState == 0) {
+            std::random_device device;
+            maskState = (std::uint64_t(device()) << 32) | device() | 1;
+        }
+        maskState ^= maskState << 13;
+        maskState ^= maskState >> 7;
+        maskState ^= maskState << 17;
+        return std::uint32_t(maskState >> 16);
+    }
+
+    void appendMasked(WsOpcode opcode, std::string_view payload, std::string& out)
+    {
+        char head[14];
+        std::size_t n = encodeFrameHeader(opcode, payload.size(), true, head);
+        head[1] = char(static_cast<unsigned char>(head[1]) | 0x80);  // masked
+        const std::uint32_t key = maskKey();
+        std::memcpy(head + n, &key, 4);
+        n += 4;
+        out.append(head, n);
+        const std::size_t at = out.size();
+        out.append(payload);
+        applyMask(&out[at], payload.size(), reinterpret_cast<const std::uint8_t*>(&key));
+    }
+
+    void upgraded(const std::shared_ptr<Exchange>& e, ClientResponseHead&& head)
+    {
+        std::string_view accept;
+        for (const auto& [name, value] : head.headers)
+            if (equalsNoCase(name, "sec-websocket-accept"))
+                accept = value;
+        if (head.status != 101) {
+            fail(e->id, EPROTO, "Expected 101 status code, got " + std::to_string(head.status), false);
+            return;
+        }
+        if (accept != computeWebSocketAccept(e->webSocketKey)) {
+            fail(e->id, EPROTO, "Mismatch websocket accept header", false);
+            return;
+        }
+        // The connection leaves the exchanges and the pool's count: it is the socket's now.
+        clearTimers(e);
+        exchanges.erase(e->id);
+        e->stage = Exchange::Stage::Done;
+        auto s = std::make_shared<Socket>();
+        s->id = e->id;
+        s->conn = std::move(e->conn);
+        s->handlers = std::move(e->webSocketHandlers);
+        s->maxMessageBytes = e->maxMessageBytes;
+        s->in = std::move(e->in);
+        sockets[s->id] = s;
+        const std::string key = keyOf(e->request);
+        --active[key];
+        next(key);
+        if (s->handlers.onOpen)
+            s->handlers.onOpen(std::move(head));
+        if (sockets.find(s->id) == sockets.end())
+            return;
+        if (!s->in.empty() && !frames(s))
+            return;
+        readSocket(s);
+    }
+
+    void readSocket(const std::shared_ptr<Socket>& s)
+    {
+        std::weak_ptr<Impl> weak = shared_from_this();
+        const std::uint64_t id = s->id;
+        s->conn->read([weak, id](net::IoResult res) {
+            auto self = weak.lock();
+            if (!self)
+                return;
+            const auto it = self->sockets.find(id);
+            if (it == self->sockets.end())
+                return;
+            const std::shared_ptr<Socket> sock = it->second;
+            if (!res.ok || res.bytes == 0) {
+                self->endSocket(sock, sock->closeSent && sock->closeCode != 1005 ? sock->closeCode : 1006, sock->closeReason);
+                return;
+            }
+            sock->in.append(reinterpret_cast<const char*>(res.data), res.bytes);
+            if (self->frames(sock))
+                self->readSocket(sock);
+        });
+    }
+
+    /// Parse the frames in `s->in`; false when the socket ended here.
+    bool frames(const std::shared_ptr<Socket>& s)
+    {
+        for (;;) {
+            WsFrameHeader h;
+            if (!tryParseFrameHeader(s->in, h))
+                return true;
+            if (h.masked) {
+                protocolError(s, 1002, "masked frame from the server");
+                return false;
+            }
+            if (h.payloadLen > s->maxMessageBytes) {
+                protocolError(s, 1009, "message too big");
+                return false;
+            }
+            if (s->in.size() - h.headerSize < h.payloadLen)
+                return true;
+            const std::string_view payload(s->in.data() + h.headerSize, std::size_t(h.payloadLen));
+            const std::uint64_t id = s->id;
+            switch (h.opcode) {
+                case WsOpcode::Text:
+                case WsOpcode::Binary:
+                case WsOpcode::Continuation: {
+                    const bool start = h.opcode != WsOpcode::Continuation;
+                    if (start == s->inMessage) {
+                        protocolError(s, 1002, "bad fragment order");
+                        return false;
+                    }
+                    if (start) {
+                        s->messageBinary = h.opcode == WsOpcode::Binary;
+                        s->message.clear();
+                    }
+                    if (s->message.size() + payload.size() > s->maxMessageBytes) {
+                        protocolError(s, 1009, "message too big");
+                        return false;
+                    }
+                    if (!h.fin) {
+                        s->message.append(payload);
+                        s->inMessage = true;
+                        break;
+                    }
+                    s->inMessage = false;
+                    const bool whole = start;  // one frame: no copy
+                    const std::string_view data = whole ? payload : (s->message.append(payload), std::string_view(s->message));
+                    if (!s->messageBinary && !isValidUtf8(data)) {
+                        protocolError(s, 1007, "invalid UTF-8 in a text message");
+                        return false;
+                    }
+                    if (s->handlers.onMessage && !s->ended && !s->closeSent)
+                        s->handlers.onMessage(data, s->messageBinary);
+                    if (sockets.find(id) == sockets.end())
+                        return false;
+                    if (!whole)
+                        s->message.clear();
+                    break;
+                }
+                case WsOpcode::Ping: {
+                    std::string pong;
+                    appendMasked(WsOpcode::Pong, payload, pong);
+                    queue(s, pong);
+                    break;
+                }
+                case WsOpcode::Pong: break;
+                case WsOpcode::Close: {
+                    int code = 1005;
+                    std::string reason;
+                    if (payload.size() >= 2) {
+                        code = (static_cast<unsigned char>(payload[0]) << 8) | static_cast<unsigned char>(payload[1]);
+                        reason.assign(payload.substr(2));
+                    }
+                    if (!s->closeSent) {
+                        // Echo the close, then the connection ends once it is written.
+                        std::string body;
+                        if (code != 1005) {
+                            body += char(code >> 8);
+                            body += char(code & 0xFF);
+                        }
+                        std::string frame;
+                        appendMasked(WsOpcode::Close, body, frame);
+                        s->closeSent = true;
+                        queue(s, frame);
+                    }
+                    endSocket(s, code, std::move(reason));
+                    return false;
+                }
+                default:
+                    protocolError(s, 1002, "unknown opcode");
+                    return false;
+            }
+            s->in.erase(0, h.headerSize + std::size_t(h.payloadLen));
+        }
+    }
+
+    void protocolError(const std::shared_ptr<Socket>& s, int code, const char* why)
+    {
+        if (!s->closeSent) {
+            std::string body;
+            body += char(code >> 8);
+            body += char(code & 0xFF);
+            body += why;
+            std::string frame;
+            appendMasked(WsOpcode::Close, body, frame);
+            s->closeSent = true;
+            queue(s, frame);
+        }
+        endSocket(s, code, why);
+    }
+
+    void queue(const std::shared_ptr<Socket>& s, const std::string& frames)
+    {
+        s->out += frames;
+        if (s->writing.empty())
+            flushSocket(s);
+    }
+
+    void flushSocket(const std::shared_ptr<Socket>& s)
+    {
+        if (s->out.empty() || !s->conn)
+            return;
+        s->writing.swap(s->out);
+        s->out.clear();
+        std::weak_ptr<Impl> weak = shared_from_this();
+        std::weak_ptr<Socket> weakSocket = s;
+        s->conn->write(reinterpret_cast<const unsigned char*>(s->writing.data()), s->writing.size(), [weak, weakSocket](net::IoResult res) {
+            auto self = weak.lock();
+            auto sock = weakSocket.lock();
+            if (!self || !sock)
+                return;
+            sock->writing.clear();
+            if (!res.ok) {
+                self->endSocket(sock, 1006, std::string());
+                return;
+            }
+            if (sock->ended) {
+                if (sock->out.empty() && sock->conn) {
+                    sock->conn->close();
+                    sock->conn.reset();
+                } else {
+                    self->flushSocket(sock);
+                }
+                return;
+            }
+            self->flushSocket(sock);
+        });
+    }
+
+    /// The socket is over: its last frames go out, then the connection closes; onClose runs once.
+    void endSocket(const std::shared_ptr<Socket>& s, int code, std::string reason)
+    {
+        if (s->ended)
+            return;
+        s->ended = true;
+        sockets.erase(s->id);
+        if (s->closeTimer)
+            loop.cancelTimer(s->closeTimer);
+        s->closeTimer = 0;
+        if (s->writing.empty() && s->out.empty() && s->conn) {
+            s->conn->close();
+            s->conn.reset();
+        }
+        const auto onClose = std::move(s->handlers.onClose);
+        s->handlers = ClientWebSocketHandlers{};
+        if (onClose)
+            onClose(code, std::move(reason));
+    }
+
+    void closeSocket(const std::shared_ptr<Socket>& s, int code, std::string_view reason)
+    {
+        if (s->closeSent || s->ended)
+            return;
+        std::string body;
+        if (code != 1005) {
+            body += char(code >> 8);
+            body += char(code & 0xFF);
+            body.append(reason.substr(0, 123));
+        }
+        std::string frame;
+        appendMasked(WsOpcode::Close, body, frame);
+        s->closeSent = true;
+        s->closeCode = code;
+        s->closeReason = std::string(reason);
+        queue(s, frame);
+        // The peer has a while to answer the close; then the connection goes regardless.
+        std::weak_ptr<Impl> weak = shared_from_this();
+        std::weak_ptr<Socket> weakSocket = s;
+        try {
+            s->closeTimer = loop.addTimer(std::chrono::milliseconds(5000), [weak, weakSocket] {
+                auto self = weak.lock();
+                auto sock = weakSocket.lock();
+                if (self && sock) {
+                    sock->closeTimer = 0;
+                    self->endSocket(sock, 1006, std::string());
+                }
+            });
+        } catch (const std::exception&) {
+        }
     }
 
     void deliver(const std::shared_ptr<Exchange>& e, std::string_view bytes)
@@ -723,6 +1044,16 @@ Client::~Client()
             c->close();
         }
     impl_->idle.clear();
+    // Open WebSockets: their connections close, with no callback.
+    for (auto& [id, sock] : impl_->sockets) {
+        if (sock->closeTimer)
+            impl_->loop.cancelTimer(sock->closeTimer);
+        sock->handlers = ClientWebSocketHandlers{};
+        sock->ended = true;
+        if (sock->conn)
+            sock->conn->close();
+    }
+    impl_->sockets.clear();
     std::vector<std::uint64_t> ids;
     for (auto& [id, e] : impl_->exchanges)
         ids.push_back(id);
@@ -766,6 +1097,66 @@ void Client::closeIdle()
         }
         pool.clear();
     }
+}
+
+std::uint64_t Client::webSocket(ClientRequest request, ClientWebSocketHandlers handlers, std::size_t maxMessageBytes)
+{
+    auto e = std::make_shared<Exchange>();
+    e->id = impl_->nextId++;
+    std::uint8_t nonce[16];
+    for (int i = 0; i < 16; i += 4) {
+        const std::uint32_t r = impl_->maskKey();
+        std::memcpy(nonce + i, &r, 4);
+    }
+    e->webSocketKey = base64Encode(nonce, sizeof nonce);
+    request.method = "GET";
+    request.body.clear();
+    request.keepAlive = false;
+    request.headers.emplace_back("Connection", "Upgrade");
+    request.headers.emplace_back("Upgrade", "websocket");
+    request.headers.emplace_back("Sec-WebSocket-Version", "13");
+    request.headers.emplace_back("Sec-WebSocket-Key", e->webSocketKey);
+    e->request = std::move(request);
+    e->webSocket = true;
+    e->maxMessageBytes = maxMessageBytes;
+    e->webSocketHandlers = std::move(handlers);
+    // The exchange's own error handler is the socket's: the handshake failed.
+    e->handlers.onError = e->webSocketHandlers.onError;
+    impl_->exchanges[e->id] = e;
+    std::weak_ptr<Impl> weak = impl_;
+    const std::uint64_t id = e->id;
+    impl_->loop.post([weak, id] {
+        if (auto self = weak.lock())
+            self->start(id);
+    });
+    return id;
+}
+
+bool Client::webSocketSend(std::uint64_t id, std::string_view data, bool binary)
+{
+    const auto it = impl_->sockets.find(id);
+    if (it == impl_->sockets.end() || it->second->closeSent)
+        return false;
+    std::string frame;
+    impl_->appendMasked(binary ? WsOpcode::Binary : WsOpcode::Text, data, frame);
+    impl_->queue(it->second, frame);
+    return true;
+}
+
+void Client::webSocketClose(std::uint64_t id, int code, std::string_view reason)
+{
+    const auto it = impl_->sockets.find(id);
+    if (it == impl_->sockets.end()) {
+        impl_->fail(id, ECANCELED, "The WebSocket was closed before it opened", true);
+        return;
+    }
+    impl_->closeSocket(it->second, code, reason);
+}
+
+std::size_t Client::webSocketBuffered(std::uint64_t id) const
+{
+    const auto it = impl_->sockets.find(id);
+    return it == impl_->sockets.end() ? 0 : it->second->out.size() + it->second->writing.size();
 }
 
 Client::Stats Client::stats() const

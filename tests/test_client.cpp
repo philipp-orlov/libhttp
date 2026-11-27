@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // http::Client against a server on the same loop, and against a raw socket for what the server does not send
-// (a chunked body, a body up to the close).
+// (a chunked body, a body up to the close). WebSockets against the server's echo route.
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -14,6 +14,7 @@
 
 #include "http/client.hpp"
 #include "http/server.hpp"
+#include "http/websocket_connection.hpp"
 #include "mini_test.hpp"
 
 namespace {
@@ -194,6 +195,74 @@ TEST(refusedTimedOutAndCanceled)
     CHECK_EQ(refused.error, ECONNREFUSED);
     CHECK_EQ(slow.error, ETIMEDOUT);
     CHECK_EQ(canceled.error, ECANCELED);
+    CHECK_EQ(client.stats().active, std::size_t(0));
+    server.detach();
+}
+
+TEST(webSocketEchoAndClosesBothWays)
+{
+    net::IoLoop loop;
+    http::ServerConfig config;
+    config.host = "127.0.0.1";
+    config.port = 0;
+    http::Server server(config);
+    std::vector<std::shared_ptr<http::WebSocketConnection>> keep;
+    server.onWebSocket("/echo", [&keep](std::shared_ptr<http::WebSocketConnection> c) {
+        http::WebSocketConnection* raw = c.get();
+        c->onMessage([raw](std::string_view data, bool binary) {
+            if (data == "close-me")
+                raw->close(4001, "bye");
+            else
+                raw->send(data, binary);
+        });
+        keep.push_back(c);
+    });
+    server.attach(loop);
+    http::Client client(loop);
+    http::ClientRequest r;
+    r.host = "127.0.0.1";
+    r.port = server.boundPort();
+    r.target = "/echo";
+
+    std::vector<std::string> got;
+    int closeCode = 0, opened = 0, errors = 0;
+    std::string closeReason;
+    auto handlers = [&] {
+        http::ClientWebSocketHandlers h;
+        h.onOpen = [&](http::ClientResponseHead&& head) { opened += head.status == 101; };
+        h.onMessage = [&](std::string_view data, bool binary) { got.push_back((binary ? "b:" : "t:") + std::to_string(data.size())); };
+        h.onClose = [&](int code, std::string reason) {
+            closeCode = code;
+            closeReason = std::move(reason);
+        };
+        h.onError = [&](int, std::string) { ++errors; };
+        return h;
+    };
+    const std::uint64_t a = client.webSocket(r, handlers());
+    loop.runWhile([&] { return opened < 1; });
+    CHECK(client.webSocketSend(a, "hello", false));
+    CHECK(client.webSocketSend(a, std::string(1 << 20, 'x'), true));
+    loop.runWhile([&] { return got.size() < 2; });
+    CHECK_EQ(got[0], std::string("t:5"));
+    CHECK_EQ(got[1], std::string("b:1048576"));
+    client.webSocketClose(a, 1000, "done");
+    loop.runWhile([&] { return closeCode == 0; });
+    CHECK_EQ(closeCode, 1000);
+    CHECK(!client.webSocketSend(a, "late", false));
+
+    closeCode = 0;
+    const std::uint64_t b = client.webSocket(r, handlers());
+    loop.runWhile([&] { return opened < 2; });
+    client.webSocketSend(b, "close-me", false);
+    loop.runWhile([&] { return closeCode == 0; });
+    CHECK_EQ(closeCode, 4001);
+    CHECK_EQ(closeReason, std::string("bye"));
+
+    http::ClientRequest missing = r;
+    missing.target = "/nothing-here";
+    client.webSocket(missing, handlers());
+    loop.runWhile([&] { return errors == 0; });
+    CHECK_EQ(opened, 2);
     CHECK_EQ(client.stats().active, std::size_t(0));
     server.detach();
 }

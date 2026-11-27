@@ -8,6 +8,10 @@
 // then the end, or an error. Names are resolved on a small thread pool of the client's own; a numeric address
 // needs none. Redirects, cookies, decompression and the other rules of fetch are the caller's.
 //
+// A WebSocket (`webSocket`) is a request whose 101 answer turns its connection over to frames: messages both ways,
+// pings answered, the closing handshake, all on the same loop. It never takes a kept connection, nor counts toward
+// the limit per host once open.
+//
 // https (`ClientRequest::tls`) goes through the TLS layer's client mode: TLS 1.2 or later, SNI, and the certificate
 // checked against the system's roots and the host name unless `verifyPeer` is off.
 #pragma once
@@ -64,6 +68,16 @@ struct ClientHandlers
     std::function<void(int code, std::string message)> onError;
 };
 
+struct ClientWebSocketHandlers
+{
+    std::function<void(ClientResponseHead&&)> onOpen;  ///< the 101 answer's head
+    std::function<void(std::string_view data, bool binary)> onMessage;
+    /// The end, after onOpen: the peer's close code and reason (1005: none), or 1006 when the connection was lost.
+    std::function<void(int code, std::string reason)> onClose;
+    /// The handshake failed (no onOpen, no onClose): an errno-style code and a message.
+    std::function<void(int code, std::string message)> onError;
+};
+
 class Client
 {
 public:
@@ -78,6 +92,17 @@ public:
     void cancel(std::uint64_t id);
     /// Close the kept connections that are idle now.
     void closeIdle();
+
+    /// Open a WebSocket: `request` names the host, port, tls, target and extra headers (Sec-WebSocket-Protocol, say);
+    /// the handshake headers are added. An id for the calls below. Messages over `maxMessageBytes` close with 1009.
+    std::uint64_t webSocket(ClientRequest request, ClientWebSocketHandlers handlers,
+                            std::size_t maxMessageBytes = std::size_t(64) << 20);
+    /// Queue a message; false when the socket is not open (yet, or any more).
+    bool webSocketSend(std::uint64_t id, std::string_view data, bool binary);
+    /// Start the closing handshake (or stop the opening one: onError(ECANCELED)). onClose follows.
+    void webSocketClose(std::uint64_t id, int code = 1000, std::string_view reason = {});
+    /// Bytes queued and not written yet.
+    std::size_t webSocketBuffered(std::uint64_t id) const;
 
     struct Stats
     {

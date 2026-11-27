@@ -11,6 +11,7 @@
 
 #include "http/client.hpp"
 #include "http/server.hpp"
+#include "http/websocket_connection.hpp"
 #include "mini_test.hpp"
 #include "test_support.hpp"
 #include "tls_pki.hpp"
@@ -47,6 +48,7 @@ struct TlsServer
     std::unique_ptr<http::Server> server;
 
     std::uint16_t port = 0;
+    std::vector<std::shared_ptr<http::WebSocketConnection>> sockets;
 
     static std::string readFile(const char* path)
     {
@@ -77,6 +79,11 @@ struct TlsServer
         server->onGet("/hello", [](http::HttpContext& c) { c.text("hello over tls"); });
         server->onPost("/echo", [](http::HttpContext& c) {
             c.bytes(c.request().body.data(), c.request().body.size(), "application/octet-stream");
+        });
+        server->onWebSocket("/ws", [this](std::shared_ptr<http::WebSocketConnection> c) {
+            http::WebSocketConnection* raw = c.get();
+            c->onMessage([raw](std::string_view data, bool binary) { raw->send(data, binary); });
+            sockets.push_back(c);
         });
         server->attach(loop);
         port = server->boundTlsPort();
@@ -135,6 +142,35 @@ TEST(aServerWithItsCertificateAsPemText)
     Result r = s.get(client, "localhost");
     CHECK_EQ(r.status, 200);
     CHECK_EQ(r.body, std::string("hello over tls"));
+}
+
+TEST(webSocketOverTls)
+{
+    testsupport::Pki pki;
+    TlsServer s(pki);
+    http::ClientOptions o;
+    o.caFile = pki.certificate;
+    http::Client client(s.loop, o);
+    http::ClientRequest q;
+    q.host = "localhost";
+    q.port = s.port;
+    q.tls = true;
+    q.target = "/ws";
+    std::string got;
+    bool open = false;
+    int closed = 0;
+    http::ClientWebSocketHandlers h;
+    h.onOpen = [&](http::ClientResponseHead&&) { open = true; };
+    h.onMessage = [&](std::string_view data, bool) { got.assign(data); };
+    h.onClose = [&](int code, std::string) { closed = code; };
+    const std::uint64_t id = client.webSocket(q, h);
+    s.loop.runWhile([&] { return !open; });
+    client.webSocketSend(id, "secure echo", false);
+    s.loop.runWhile([&] { return got.empty(); });
+    CHECK_EQ(got, std::string("secure echo"));
+    client.webSocketClose(id);
+    s.loop.runWhile([&] { return closed == 0; });
+    CHECK_EQ(closed, 1000);
 }
 
 TEST(httpsRefusesWhatItCannotTrust)
