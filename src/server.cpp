@@ -755,6 +755,8 @@ private:
         if (request_.isUpgrade && request_.upgradeTo == "websocket") {
             const Server::WebSocketRoute* route =
                 server_.webSocketRoutes_.match(HttpMethod::Get, request_.path, params);
+            if (!route && server_.webSocketFallback_)
+                route = &*server_.webSocketFallback_;
             if (route) {
                 if (upgradeToWebSocket(*route, std::move(params)))
                     return;
@@ -2148,6 +2150,12 @@ Server& Server::onWebSocket(std::string pattern, WebSocketHandler handler, WebSo
 {
     webSocketRoutes_.add(HttpMethod::Get, std::move(pattern),
                          WebSocketRoute{std::move(handler), std::move(options)});
+    return *this;
+}
+
+Server& Server::onWebSocketFallback(WebSocketHandler handler, WebSocketRouteOptions options)
+{
+    webSocketFallback_ = WebSocketRoute{std::move(handler), std::move(options)};
     return *this;
 }
 

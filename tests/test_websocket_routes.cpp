@@ -198,6 +198,18 @@ void acceptHookPassesOn()
     };
     f.server->onWebSocket("/live", [&](std::shared_ptr<http::WebSocketConnection> c) { f.sockets.push_back(c); }, options);
     f.server->onGet("/live", [](http::HttpContext& c) { c.status(426).text("plain route"); });
+    // Any other path: the fallback, which passes everything on; onRequest answers.
+    http::WebSocketRouteOptions passOn;
+    passOn.accept = [](const http::WebSocketHandshakeRequest&) {
+        http::WebSocketAccept decision;
+        decision.status = 0;
+        return decision;
+    };
+    f.server->onWebSocketFallback([&](std::shared_ptr<http::WebSocketConnection> c) { f.sockets.push_back(c); }, passOn);
+    f.server->onRequest([](http::HttpContext& c, std::function<void()> done) {
+        c.status(418).text("fallback");
+        done();
+    });
     f.start();
     int a = connectTo(f.config.port);
     const std::string reply = handshake(a, "/live");
@@ -206,6 +218,9 @@ void acceptHookPassesOn()
     int b = connectTo(f.config.port);
     expect(handshake(b, "/live", "Authorization: Bearer good\r\n").rfind("HTTP/1.1 101", 0) == 0, "an accepted one upgrades");
     ::close(b);
+    int c = connectTo(f.config.port);
+    expect(handshake(c, "/elsewhere/x").rfind("HTTP/1.1 418", 0) == 0, "the WebSocket fallback passes on to onRequest");
+    ::close(c);
 }
 
 void perRouteLimits()

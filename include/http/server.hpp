@@ -218,6 +218,9 @@ public:
         fallback_ = std::move(handler);
         return *this;
     }
+    // Every WebSocket upgrade that no WebSocket route took, on any path. Its accept hook may pass a request on to the
+    // plain routes and onRequest (status 0).
+    Server& onWebSocketFallback(WebSocketHandler handler, WebSocketRouteOptions options);
 
     // Lazily creates (on first call) and returns the worker thread
     // pool, sized from config_.workerThreads (default 2 if unset).
@@ -296,6 +299,7 @@ private:
         WebSocketRouteOptions options;
     };
     RouteTable<WebSocketRoute> webSocketRoutes_;
+    std::optional<WebSocketRoute> webSocketFallback_;
     RouteTable<StreamHandler> streamRoutes_;
     struct RawRoute
     {
