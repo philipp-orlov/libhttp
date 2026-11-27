@@ -207,7 +207,8 @@ TEST(webSocketEchoAndClosesBothWays)
     config.port = 0;
     http::Server server(config);
     std::vector<std::shared_ptr<http::WebSocketConnection>> keep;
-    server.onWebSocket("/echo", [&keep](std::shared_ptr<http::WebSocketConnection> c) {
+    std::vector<std::string> serverClosed;
+    server.onWebSocket("/echo", [&keep, &serverClosed](std::shared_ptr<http::WebSocketConnection> c) {
         http::WebSocketConnection* raw = c.get();
         c->onMessage([raw](std::string_view data, bool binary) {
             if (data == "close-me")
@@ -216,6 +217,7 @@ TEST(webSocketEchoAndClosesBothWays)
                 raw->send(data, binary);
         });
         keep.push_back(c);
+        c->onClose([raw, &serverClosed] { serverClosed.push_back(std::to_string(raw->closeCode()) + " " + raw->closeReason()); });
     });
     server.attach(loop);
     http::Client client(loop);
@@ -257,6 +259,9 @@ TEST(webSocketEchoAndClosesBothWays)
     loop.runWhile([&] { return closeCode == 0; });
     CHECK_EQ(closeCode, 4001);
     CHECK_EQ(closeReason, std::string("bye"));
+    loop.runWhile([&] { return serverClosed.size() < 2; });
+    CHECK_EQ(serverClosed[0], std::string("1000 done"));  // the client's code and reason
+    CHECK_EQ(serverClosed[1], std::string("4001 bye"));   // the server's own
 
     http::ClientRequest missing = r;
     missing.target = "/nothing-here";

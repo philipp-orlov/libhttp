@@ -153,6 +153,15 @@ public:
     {
         routeParams_ = std::move(params);
     }
+    // The close frame that ended the connection, for the close handler: the peer's, or this side's own when it closed
+    // first; 1005 for a close frame with no code, 1006 when the connection ended with none.
+    uint16_t closeCode() const { return closeCode_; }
+    const std::string& closeReason() const { return closeReason_; }
+    void setClose(uint16_t code, std::string_view reason)
+    {
+        closeCode_ = code;
+        closeReason_.assign(reason);
+    }
     MessageHandler& messageCallback() { return onMessage_; }
     CloseHandler& closeCallback() { return onClose_; }
     // Called once the connection is gone, after onClose ran: drops every
@@ -178,6 +187,8 @@ private:
     std::function<void(Buffer&&, bool)> sendBufferFunction_;
     std::function<void(uint16_t, std::string_view)> closeFunction_;
     std::string subprotocol_;
+    uint16_t closeCode_ = 1006;
+    std::string closeReason_;
     std::shared_ptr<void> userData_;
     std::mutex postMutex_;
     std::function<bool(std::function<void()>)> postFunction_;

@@ -1517,6 +1517,14 @@ private:
                         return false;
                     }
                 }
+                if (webSocketConnection_ && !webSocketClosing_) {
+                    if (payload.size() >= 2)
+                        webSocketConnection_->setClose(
+                            uint16_t(static_cast<unsigned char>(payload[0]) * 256u + static_cast<unsigned char>(payload[1])),
+                            payload.substr(2));
+                    else
+                        webSocketConnection_->setClose(1005, {});
+                }
                 if (webSocketClosing_) {
                     closeAndCleanup();
                 } else {
@@ -1689,6 +1697,8 @@ private:
             return;
 
         webSocketClosing_ = true;
+        if (webSocketConnection_)
+            webSocketConnection_->setClose(code, reason.substr(0, std::min<size_t>(reason.size(), 123)));
         char payload[125];
         payload[0] = static_cast<char>(code >> 8);
         payload[1] = static_cast<char>(code & 0xff);
