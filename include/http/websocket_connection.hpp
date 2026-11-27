@@ -29,7 +29,8 @@ struct WebSocketHandshakeRequest
 // What the accept hook decides.
 struct WebSocketAccept
 {
-    int status = 101;          // anything else refuses the handshake with that status
+    int status = 101;          // anything else refuses the handshake with that status; 0: not a WebSocket after
+                               // all, so the request goes on to the plain routes (and nothing is sent here)
     std::string subprotocol;   // echoed in Sec-WebSocket-Protocol when it was offered; empty = none
     std::shared_ptr<void> userData;  // handed to the handler as WebSocketConnection::userData()
 };

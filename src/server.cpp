@@ -756,8 +756,9 @@ private:
             const Server::WebSocketRoute* route =
                 server_.webSocketRoutes_.match(HttpMethod::Get, request_.path, params);
             if (route) {
-                upgradeToWebSocket(*route, std::move(params));
-                return;
+                if (upgradeToWebSocket(*route, std::move(params)))
+                    return;
+                params.clear();  // not a WebSocket after all (the accept hook said 0): routed as a plain request
             }
         }
 
@@ -1135,7 +1136,8 @@ private:
 
     // --- WebSocket path ---
 
-    void upgradeToWebSocket(const Server::WebSocketRoute& route,
+    /// False when the route's accept hook passed the request on (status 0): nothing was sent.
+    bool upgradeToWebSocket(const Server::WebSocketRoute& route,
                             std::vector<std::pair<std::string, std::string>> params)
     {
         std::string_view key = request_.headers.get("Sec-WebSocket-Key");
@@ -1147,14 +1149,14 @@ private:
                 key) {
             context_.status(400).text("Bad Request: invalid WebSocket handshake");
             sendResponse();
-            return;
+            return true;
         }
         const std::string_view origin = request_.headers.get("Origin");
         if (!server_.config().allowedOrigins.empty() && !origin.empty() &&
             !listedIgnoreCase(server_.config().allowedOrigins, origin)) {
             context_.status(403).text("Forbidden: origin not allowed");
             sendResponse();
-            return;
+            return true;
         }
         if (server_.config().allowedOrigins.empty() && server_.config().webSocketSameOrigin && !origin.empty()) {
             const size_t scheme = origin.find("://");
@@ -1163,7 +1165,7 @@ private:
             if (!equalsIgnoreCase(originHost, hostWithoutPort(request_.headers.get("Host")))) {
                 context_.status(403).text("Forbidden: cross-site WebSocket");
                 sendResponse();
-                return;
+                return true;
             }
         }
         // Sub-protocol: the first of the client's offers the route lists.
@@ -1185,7 +1187,7 @@ private:
             if (chosen.empty()) {
                 context_.status(400).text("Bad Request: unsupported WebSocket sub-protocol");
                 sendResponse();
-                return;
+                return true;
             }
         }
         std::shared_ptr<void> userData;
@@ -1197,10 +1199,12 @@ private:
             } catch (...) {
                 decision.status = 500;
             }
+            if (decision.status == 0)
+                return false;
             if (decision.status != 101) {
                 context_.status(decision.status).text(reasonPhrase(decision.status));
                 sendResponse();
-                return;
+                return true;
             }
             userData = std::move(decision.userData);
             // RFC 6455: the server may only pick a protocol the client offered.
@@ -1258,6 +1262,7 @@ private:
         afterFlush_ = AfterFlush::Upgrade;
         if (!processing_)
             flush();
+        return true;
     }
 
     // The 101 (and any responses corked before it) is on the wire.

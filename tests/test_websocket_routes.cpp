@@ -184,6 +184,30 @@ void acceptHook()
     ::close(c);
 }
 
+void acceptHookPassesOn()
+{
+    // Status 0 from the accept hook: no handshake; the request goes to the plain routes, which answer it.
+    Fixture f;
+    f.server = std::make_unique<http::Server>(f.config);
+    http::WebSocketRouteOptions options;
+    options.accept = [](const http::WebSocketHandshakeRequest& request) {
+        http::WebSocketAccept decision;
+        if (request.request.headers.get("Authorization") != "Bearer good")
+            decision.status = 0;
+        return decision;
+    };
+    f.server->onWebSocket("/live", [&](std::shared_ptr<http::WebSocketConnection> c) { f.sockets.push_back(c); }, options);
+    f.server->onGet("/live", [](http::HttpContext& c) { c.status(426).text("plain route"); });
+    f.start();
+    int a = connectTo(f.config.port);
+    const std::string reply = handshake(a, "/live");
+    expect(reply.rfind("HTTP/1.1 426", 0) == 0, "a passed-on upgrade reaches the plain route");
+    ::close(a);
+    int b = connectTo(f.config.port);
+    expect(handshake(b, "/live", "Authorization: Bearer good\r\n").rfind("HTTP/1.1 101", 0) == 0, "an accepted one upgrades");
+    ::close(b);
+}
+
 void perRouteLimits()
 {
     Fixture f;
@@ -327,6 +351,7 @@ int main()
 {
     subprotocols();
     acceptHook();
+    acceptHookPassesOn();
     perRouteLimits();
     pooledSend();
     queueLimitCountsPooledFrames();
