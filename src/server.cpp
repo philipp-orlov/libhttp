@@ -770,6 +770,8 @@ private:
         }
 
         const Handler* handler = server_.router_.match(request_.method, request_.path, params);
+        if (!handler && server_.fallback_)
+            handler = &server_.fallback_;
         if (handler) {
             context_.swapRouteParams(params);
             try {
@@ -2112,7 +2114,10 @@ Server::Server(ServerConfig config) : config_(std::move(config))
 
 Server::~Server()
 {
-    stop();
+    if (attached_)
+        detach();
+    else
+        stop();
 }
 
 Server& Server::onStaticFiles(std::string urlPrefix, std::string rootDir)
@@ -2314,11 +2319,14 @@ void Server::scheduleIdleSweep(size_t index)
     if (config_.idleTrimSeconds <= 0)
         return;
     try {
-        loops_[index]->addTimer(std::chrono::seconds(config_.idleTrimSeconds), [this, index] {
+        const uint64_t id = loops_[index]->addTimer(std::chrono::seconds(config_.idleTrimSeconds), [this, index] {
             for (const auto& session : sessionPools_[index]->all)
                 session->trimIfIdle();
             scheduleIdleSweep(index);
         });
+        if (sweepTimers_.size() <= index)
+            sweepTimers_.resize(index + 1);
+        sweepTimers_[index] = id;
     } catch (const std::exception&) {
         // Cannot happen once running: a timer's slot is free again before its
         // callback runs, and this re-arms from there.
@@ -2354,8 +2362,9 @@ void Server::run(std::function<bool()> shouldStop, std::function<void()> onListe
 #endif
     try {
         for (size_t i = 0; i < config_.ioThreads; ++i) {
-            loops_[i] =
-                std::make_unique<IoLoop>(config_.reactorTaskCapacity, config_.reactorTimerCapacity);
+            ownedLoops_.push_back(
+                std::make_unique<IoLoop>(config_.reactorTaskCapacity, config_.reactorTimerCapacity));
+            loops_[i] = ownedLoops_.back().get();
             sessionPools_[i] = std::make_unique<internal::SessionPool>();
             sessionPools_[i]->capacity = config_.maxConnectionsPerLoop;
             scheduleIdleSweep(i);
@@ -2469,6 +2478,64 @@ void Server::run(std::function<bool()> shouldStop, std::function<void()> onListe
     sessionPools_.clear();
     if (controlFailure)
         std::rethrow_exception(controlFailure);
+}
+
+void Server::attach(IoLoop& loop)
+{
+    if (!loops_.empty())
+        throw std::logic_error("a Server is run or attached once");
+    attached_ = true;
+    running_.store(true, std::memory_order_relaxed);
+    loops_.assign(1, &loop);
+    listeners_.resize(1);
+    tlsListeners_.resize(1);
+    sessionPools_.resize(1);
+    sessionPools_[0] = std::make_unique<internal::SessionPool>();
+    sessionPools_[0]->capacity = config_.maxConnectionsPerLoop;
+    try {
+        if (config_.httpEnabled) {
+            listeners_[0] = std::make_unique<TcpListener>(loop, config_.host, config_.port, config_.reusePort);
+            listeners_[0]->asyncAccept([this](socket_t fd) { handleAccept(0, fd); });
+        }
+        if (config_.tls) {
+            tlsListeners_[0] = std::make_unique<TcpListener>(loop, config_.host, config_.tls->port, config_.reusePort);
+            tlsListeners_[0]->asyncAccept([this](socket_t fd) { handleAccept(0, fd, true); });
+        }
+    } catch (...) {
+        running_ = false;
+        listeners_.clear();
+        tlsListeners_.clear();
+        sessionPools_.clear();
+        loops_.clear();
+        throw;
+    }
+    scheduleIdleSweep(0);
+    loopsReady_.store(true, std::memory_order_release);
+}
+
+void Server::detach()
+{
+    if (!attached_ || !running_)
+        return;
+    running_ = false;
+    if (!sweepTimers_.empty() && sweepTimers_[0])
+        loops_[0]->cancelTimer(sweepTimers_[0]);
+    if (listeners_[0])
+        listeners_[0]->close();
+    if (tlsListeners_[0])
+        tlsListeners_[0]->close();
+    for (auto& session : sessionPools_[0]->all)
+        session->shutdown();
+    if (pool_)
+        pool_->shutdown();
+}
+
+uint16_t Server::boundPort() const
+{
+    for (const auto& l : listeners_)
+        if (l)
+            return l->localPort();
+    return 0;
 }
 
 Server::Stats Server::stats() const

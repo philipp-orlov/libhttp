@@ -222,6 +222,12 @@ if(HTTP_BUILD_TESTS AND BUILD_TESTING)
         target_link_libraries(http_soak_portable PRIVATE psapi)
     endif()
 
+    add_executable(http_test_attach tests/test_attach.cpp)
+    target_link_libraries(http_test_attach PRIVATE http)
+    target_include_directories(http_test_attach PRIVATE ${HTTP_LIBCORE_DIR}/libbase/tests)
+    add_test(NAME http_attach COMMAND http_test_attach)
+    set_tests_properties(http_attach PROPERTIES TIMEOUT 60)
+
     add_executable(http_test_raw_routes tests/test_raw_routes.cpp)
     target_link_libraries(http_test_raw_routes PRIVATE http)
     add_test(NAME http_raw_routes COMMAND http_test_raw_routes)

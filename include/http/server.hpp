@@ -207,6 +207,14 @@ public:
         return *this;
     }
 
+    // Every request that no route, stream, WebSocket or static file route took: the asynchronous form, before the
+    // 404 or 405 the server would answer. For a host with its own routing (pechka's Bun.serve).
+    Server& onRequest(Handler handler)
+    {
+        fallback_ = std::move(handler);
+        return *this;
+    }
+
     // Lazily creates (on first call) and returns the worker thread
     // pool, sized from config_.workerThreads (default 2 if unset).
     ThreadPool& pool();
@@ -217,6 +225,14 @@ public:
     // a client that waits for it cannot be refused.
     void run(std::function<bool()> shouldStop = {}, std::function<void()> onListening = {});
     void stop();
+
+    // Serve on a loop the caller owns and runs, instead of run()'s threads: handlers run on that loop's thread, with
+    // no hop. One loop (ioThreads is taken as 1). Throws what binding the port throws. detach() closes the listeners
+    // and every connection; call both on the loop's thread. A server is run() or attached, once.
+    void attach(IoLoop& loop);
+    void detach();
+    // The port of the HTTP listener: the one the system chose when port 0 was asked. 0 before listening.
+    uint16_t boundPort() const;
 
     const ServerConfig& config() const { return config_; }
     BufferPool::Stats bufferStats() const { return buffers_.stats(); }
@@ -286,7 +302,11 @@ private:
     mutable std::mutex poolMutex_;
     std::unique_ptr<ThreadPool> pool_;
 
-    std::vector<std::unique_ptr<IoLoop>> loops_;
+    std::vector<IoLoop*> loops_;
+    std::vector<std::unique_ptr<IoLoop>> ownedLoops_;  // run()'s; empty when attached
+    bool attached_ = false;
+    std::vector<uint64_t> sweepTimers_;
+    Handler fallback_;
     std::atomic<bool> loopsReady_{false};  // loops_ is complete and no longer changes
     std::vector<std::unique_ptr<TcpListener>> listeners_;
     std::vector<std::unique_ptr<TcpListener>> tlsListeners_;
