@@ -3,11 +3,7 @@
 
 #include "http/client.hpp"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
 #include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -17,6 +13,7 @@
 #include <map>
 #include <random>
 
+#include "net/connect.hpp"
 #include "http/base64.hpp"
 #include "http/internal/tls_stream.hpp"
 #include "http/thread_pool.hpp"
@@ -114,9 +111,7 @@ struct Exchange
     std::size_t maxMessageBytes = 0;
     ClientWebSocketHandlers webSocketHandlers;
     std::uint64_t timeoutTimer = 0;
-    std::uint64_t connectTimer = 0;
-    std::unique_ptr<net::FdWatcher> connectWatch;
-    int connectFd = -1;
+    std::unique_ptr<net::TcpConnect> connecting;
 };
 
 struct Client::Impl : std::enable_shared_from_this<Client::Impl>
@@ -190,7 +185,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         const std::uint16_t port = e->request.port;
         sockaddr_storage address{};
         socklen_t length = 0;
-        if (numeric(host, port, address, length)) {
+        if (net::numericAddress(host, port, address, length)) {
             connectTo(e, address, length);
             return;
         }
@@ -199,26 +194,9 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         std::weak_ptr<Impl> weak = shared_from_this();
         const std::uint64_t id = e->id;
         resolver->enqueue([weak, host, port, id, &loop = this->loop] {
-            addrinfo hints{};
-            hints.ai_family = AF_UNSPEC;
-            hints.ai_socktype = SOCK_STREAM;
-            addrinfo* result = nullptr;
-            const int rc = ::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &result);
             sockaddr_storage address{};
             socklen_t length = 0;
-            if (rc == 0 && result) {
-                // IPv4 first: a server that listens on 0.0.0.0 answers there, and most do.
-                const addrinfo* pick = result;
-                for (const addrinfo* a = result; a; a = a->ai_next)
-                    if (a->ai_family == AF_INET) {
-                        pick = a;
-                        break;
-                    }
-                std::memcpy(&address, pick->ai_addr, pick->ai_addrlen);
-                length = socklen_t(pick->ai_addrlen);
-            }
-            if (result)
-                ::freeaddrinfo(result);
+            const int rc = net::resolveAddress(host, port, address, length);
             loop.post([weak, id, rc, address, length] {
                 auto self = weak.lock();
                 if (!self)
@@ -226,7 +204,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                 const auto it = self->exchanges.find(id);
                 if (it == self->exchanges.end())
                     return;
-                if (rc != 0 || length == 0) {
+                if (rc != 0) {
                     self->fail(id, EHOSTUNREACH, std::string("Unable to resolve the host: ") + ::gai_strerror(rc), false);
                     return;
                 }
@@ -235,88 +213,31 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         });
     }
 
-    static bool numeric(const std::string& host, std::uint16_t port, sockaddr_storage& address, socklen_t& length)
-    {
-        auto* v4 = reinterpret_cast<sockaddr_in*>(&address);
-        if (::inet_pton(AF_INET, host.c_str(), &v4->sin_addr) == 1) {
-            v4->sin_family = AF_INET;
-            v4->sin_port = htons(port);
-            length = sizeof(sockaddr_in);
-            return true;
-        }
-        auto* v6 = reinterpret_cast<sockaddr_in6*>(&address);
-        if (::inet_pton(AF_INET6, host.c_str(), &v6->sin6_addr) == 1) {
-            v6->sin6_family = AF_INET6;
-            v6->sin6_port = htons(port);
-            length = sizeof(sockaddr_in6);
-            return true;
-        }
-        if (host == "localhost") {
-            v4->sin_family = AF_INET;
-            v4->sin_port = htons(port);
-            v4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            length = sizeof(sockaddr_in);
-            return true;
-        }
-        return false;
-    }
-
     void connectTo(const std::shared_ptr<Exchange>& e, const sockaddr_storage& address, socklen_t length)
     {
-        const int fd = ::socket(address.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (fd < 0) {
-            fail(e->id, errno, std::strerror(errno), false);
-            return;
-        }
-        int one = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         ++connects;
-        if (::connect(fd, reinterpret_cast<const sockaddr*>(&address), length) == 0) {
-            connected(e, fd);
-            return;
-        }
-        if (errno != EINPROGRESS) {
-            const int err = errno;
-            ::close(fd);
-            fail(e->id, err, std::strerror(err), false);
-            return;
-        }
-        e->connectFd = fd;
-        e->connectWatch = std::make_unique<net::FdWatcher>(loop, fd);
+        e->connecting = std::make_unique<net::TcpConnect>(loop);
         std::weak_ptr<Impl> weak = shared_from_this();
         const std::uint64_t id = e->id;
-        e->connectWatch->start(net::FdWatcher::Writable, [weak, id](std::uint32_t) {
+        e->connecting->start(address, length, options.connectTimeout, [weak, id](int fd, int error) {
             auto self = weak.lock();
-            if (!self)
-                return;
-            const auto it = self->exchanges.find(id);
-            if (it == self->exchanges.end())
-                return;
-            const std::shared_ptr<Exchange> ex = it->second;
-            const int cfd = ex->connectFd;
-            ex->connectWatch->stop();
-            if (ex->connectTimer)
-                self->loop.cancelTimer(ex->connectTimer);
-            ex->connectTimer = 0;
-            int err = 0;
-            socklen_t len = sizeof err;
-            ::getsockopt(cfd, SOL_SOCKET, SO_ERROR, &err, &len);
-            ex->connectFd = -1;
-            if (err) {
-                ::close(cfd);
-                self->fail(id, err, std::strerror(err), false);
+            if (!self) {
+                if (fd >= 0)
+                    ::close(fd);
                 return;
             }
-            self->connected(ex, cfd);
+            const auto it = self->exchanges.find(id);
+            if (it == self->exchanges.end()) {
+                if (fd >= 0)
+                    ::close(fd);
+                return;
+            }
+            if (error) {
+                self->fail(id, error, error == ETIMEDOUT ? "Connection timed out" : std::strerror(error), false);
+                return;
+            }
+            self->connected(it->second, fd);
         });
-        try {
-            e->connectTimer = loop.addTimer(options.connectTimeout, [weak, id] {
-                if (auto self = weak.lock())
-                    self->fail(id, ETIMEDOUT, "Connection timed out", true);
-            });
-        } catch (const std::exception&) {
-            // The loop's timer slots are all taken: the connect goes on without its own timeout (the system's applies).
-        }
     }
 
     void connected(const std::shared_ptr<Exchange>& e, int fd)
@@ -985,15 +906,9 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
     {
         if (e->timeoutTimer)
             loop.cancelTimer(e->timeoutTimer);
-        if (e->connectTimer)
-            loop.cancelTimer(e->connectTimer);
-        e->timeoutTimer = e->connectTimer = 0;
-        if (e->connectWatch)
-            e->connectWatch->stop();
-        if (e->connectFd >= 0) {
-            ::close(e->connectFd);
-            e->connectFd = -1;
-        }
+        e->timeoutTimer = 0;
+        if (e->connecting)
+            e->connecting->cancel();
     }
 
     /// End an exchange with an error. `fromTimer` or a cancel: the handler runs on a posted task, not on this frame.
