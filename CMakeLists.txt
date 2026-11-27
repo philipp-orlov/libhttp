@@ -52,6 +52,9 @@ set(HTTP_SOURCES
     src/thread_pool.cpp
     src/server.cpp
 )
+if(NOT WIN32)
+    list(APPEND HTTP_SOURCES src/client.cpp)  # POSIX sockets and FdWatcher (epoll)
+endif()
 
 # libcore supplies libbase (base64, UTF-8, SHA-1) and libjson: a sibling checkout by default, ignored when the
 # including project already provides the targets.
@@ -220,6 +223,14 @@ if(HTTP_BUILD_TESTS AND BUILD_TESTING)
     target_link_libraries(http_soak_portable PRIVATE http)
     if(WIN32)
         target_link_libraries(http_soak_portable PRIVATE psapi)
+    endif()
+
+    if(NOT WIN32)
+        add_executable(http_test_client tests/test_client.cpp)
+        target_link_libraries(http_test_client PRIVATE http)
+        target_include_directories(http_test_client PRIVATE ${HTTP_LIBCORE_DIR}/libbase/tests)
+        add_test(NAME http_client COMMAND http_test_client)
+        set_tests_properties(http_client PROPERTIES TIMEOUT 60)
     endif()
 
     add_executable(http_test_attach tests/test_attach.cpp)

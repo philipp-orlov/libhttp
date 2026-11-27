@@ -1,0 +1,722 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
+#include "http/client.hpp"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <deque>
+#include <map>
+
+#include "http/thread_pool.hpp"
+
+namespace http {
+
+namespace {
+
+bool equalsNoCase(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    return true;
+}
+
+bool containsTokenNoCase(std::string_view list, std::string_view token)
+{
+    std::size_t start = 0;
+    while (start <= list.size()) {
+        std::size_t end = list.find(',', start);
+        if (end == std::string_view::npos)
+            end = list.size();
+        std::string_view item = list.substr(start, end - start);
+        while (!item.empty() && (item.front() == ' ' || item.front() == '\t'))
+            item.remove_prefix(1);
+        while (!item.empty() && (item.back() == ' ' || item.back() == '\t'))
+            item.remove_suffix(1);
+        if (equalsNoCase(item, token))
+            return true;
+        start = end + 1;
+    }
+    return false;
+}
+
+}  // namespace
+
+struct Exchange;
+
+/// A connection to one host and port: in use by one exchange, or idle in the pool.
+struct Conn
+{
+    std::string key;
+    std::shared_ptr<net::TcpConnection> tcp;
+    std::uint64_t idleTimer = 0;
+    bool reused = false;
+};
+
+struct Exchange
+{
+    std::uint64_t id = 0;
+    ClientRequest request;
+    ClientHandlers handlers;
+    std::shared_ptr<Conn> conn;
+    std::string out;  ///< the bytes being written; alive until the write completes
+    std::string in;   ///< bytes read and not parsed yet
+    enum class Body : std::uint8_t { None, Length, Chunked, UntilClose } body = Body::None;
+    enum class Stage : std::uint8_t { Waiting, Connecting, Head, Body, Done } stage = Stage::Waiting;
+    std::uint64_t remaining = 0;  ///< of the Content-Length, or of the current chunk
+    bool inChunkData = false;
+    bool keepConnection = true;
+    bool gotBytes = false;
+    bool retried = false;
+    std::uint64_t timeoutTimer = 0;
+    std::uint64_t connectTimer = 0;
+    std::unique_ptr<net::FdWatcher> connectWatch;
+    int connectFd = -1;
+};
+
+struct Client::Impl : std::enable_shared_from_this<Client::Impl>
+{
+    net::IoLoop& loop;
+    ClientOptions options;
+    std::unique_ptr<ThreadPool> resolver;
+    std::map<std::uint64_t, std::shared_ptr<Exchange>> exchanges;
+    std::map<std::string, std::vector<std::shared_ptr<Conn>>> idle;
+    std::map<std::string, std::size_t> active;  ///< connections in use or being opened, by host
+    std::map<std::string, std::deque<std::uint64_t>> waiting;
+    std::uint64_t nextId = 1;
+    std::uint64_t connects = 0, reused = 0;
+    bool closed = false;
+
+    Impl(net::IoLoop& l, ClientOptions o) : loop(l), options(o) {}
+
+    static std::string keyOf(const ClientRequest& r) { return r.host + ":" + std::to_string(r.port); }
+
+    void start(std::uint64_t id)
+    {
+        const auto it = exchanges.find(id);
+        if (it == exchanges.end())
+            return;
+        const std::shared_ptr<Exchange> e = it->second;
+        if (e->request.timeout.count() > 0 && !e->timeoutTimer) {
+            std::weak_ptr<Impl> weak = shared_from_this();
+            e->timeoutTimer = loop.addTimer(e->request.timeout, [weak, id] {
+                if (auto self = weak.lock())
+                    self->fail(id, ETIMEDOUT, "The request timed out", true);
+            });
+        }
+        const std::string key = keyOf(e->request);
+        auto& pool = idle[key];
+        while (!pool.empty()) {
+            std::shared_ptr<Conn> c = pool.back();
+            pool.pop_back();
+            if (c->idleTimer)
+                loop.cancelTimer(c->idleTimer);
+            c->idleTimer = 0;
+            if (!c->tcp->isOpen())
+                continue;
+            c->reused = true;
+            ++reused;
+            ++active[key];
+            e->conn = c;
+            send(e);
+            return;
+        }
+        if (active[key] >= options.maxConnectionsPerHost) {
+            waiting[key].push_back(id);
+            return;
+        }
+        ++active[key];
+        e->stage = Exchange::Stage::Connecting;
+        resolve(e);
+    }
+
+    void resolve(const std::shared_ptr<Exchange>& e)
+    {
+        const std::string host = e->request.host;
+        const std::uint16_t port = e->request.port;
+        sockaddr_storage address{};
+        socklen_t length = 0;
+        if (numeric(host, port, address, length)) {
+            connectTo(e, address, length);
+            return;
+        }
+        if (!resolver)
+            resolver = std::make_unique<ThreadPool>(options.resolverThreads ? options.resolverThreads : 1, 1024);
+        std::weak_ptr<Impl> weak = shared_from_this();
+        const std::uint64_t id = e->id;
+        resolver->enqueue([weak, host, port, id, &loop = this->loop] {
+            addrinfo hints{};
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            addrinfo* result = nullptr;
+            const int rc = ::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &result);
+            sockaddr_storage address{};
+            socklen_t length = 0;
+            if (rc == 0 && result) {
+                // IPv4 first: a server that listens on 0.0.0.0 answers there, and most do.
+                const addrinfo* pick = result;
+                for (const addrinfo* a = result; a; a = a->ai_next)
+                    if (a->ai_family == AF_INET) {
+                        pick = a;
+                        break;
+                    }
+                std::memcpy(&address, pick->ai_addr, pick->ai_addrlen);
+                length = socklen_t(pick->ai_addrlen);
+            }
+            if (result)
+                ::freeaddrinfo(result);
+            loop.post([weak, id, rc, address, length] {
+                auto self = weak.lock();
+                if (!self)
+                    return;
+                const auto it = self->exchanges.find(id);
+                if (it == self->exchanges.end())
+                    return;
+                if (rc != 0 || length == 0) {
+                    self->fail(id, EHOSTUNREACH, std::string("Unable to resolve the host: ") + ::gai_strerror(rc), false);
+                    return;
+                }
+                self->connectTo(it->second, address, length);
+            });
+        });
+    }
+
+    static bool numeric(const std::string& host, std::uint16_t port, sockaddr_storage& address, socklen_t& length)
+    {
+        auto* v4 = reinterpret_cast<sockaddr_in*>(&address);
+        if (::inet_pton(AF_INET, host.c_str(), &v4->sin_addr) == 1) {
+            v4->sin_family = AF_INET;
+            v4->sin_port = htons(port);
+            length = sizeof(sockaddr_in);
+            return true;
+        }
+        auto* v6 = reinterpret_cast<sockaddr_in6*>(&address);
+        if (::inet_pton(AF_INET6, host.c_str(), &v6->sin6_addr) == 1) {
+            v6->sin6_family = AF_INET6;
+            v6->sin6_port = htons(port);
+            length = sizeof(sockaddr_in6);
+            return true;
+        }
+        if (host == "localhost") {
+            v4->sin_family = AF_INET;
+            v4->sin_port = htons(port);
+            v4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            length = sizeof(sockaddr_in);
+            return true;
+        }
+        return false;
+    }
+
+    void connectTo(const std::shared_ptr<Exchange>& e, const sockaddr_storage& address, socklen_t length)
+    {
+        const int fd = ::socket(address.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            fail(e->id, errno, std::strerror(errno), false);
+            return;
+        }
+        int one = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        ++connects;
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&address), length) == 0) {
+            connected(e, fd);
+            return;
+        }
+        if (errno != EINPROGRESS) {
+            const int err = errno;
+            ::close(fd);
+            fail(e->id, err, std::strerror(err), false);
+            return;
+        }
+        e->connectFd = fd;
+        e->connectWatch = std::make_unique<net::FdWatcher>(loop, fd);
+        std::weak_ptr<Impl> weak = shared_from_this();
+        const std::uint64_t id = e->id;
+        e->connectWatch->start(net::FdWatcher::Writable, [weak, id](std::uint32_t) {
+            auto self = weak.lock();
+            if (!self)
+                return;
+            const auto it = self->exchanges.find(id);
+            if (it == self->exchanges.end())
+                return;
+            const std::shared_ptr<Exchange> ex = it->second;
+            const int cfd = ex->connectFd;
+            ex->connectWatch->stop();
+            if (ex->connectTimer)
+                self->loop.cancelTimer(ex->connectTimer);
+            ex->connectTimer = 0;
+            int err = 0;
+            socklen_t len = sizeof err;
+            ::getsockopt(cfd, SOL_SOCKET, SO_ERROR, &err, &len);
+            ex->connectFd = -1;
+            if (err) {
+                ::close(cfd);
+                self->fail(id, err, std::strerror(err), false);
+                return;
+            }
+            self->connected(ex, cfd);
+        });
+        e->connectTimer = loop.addTimer(options.connectTimeout, [weak, id] {
+            if (auto self = weak.lock())
+                self->fail(id, ETIMEDOUT, "Connection timed out", true);
+        });
+    }
+
+    void connected(const std::shared_ptr<Exchange>& e, int fd)
+    {
+        auto c = std::make_shared<Conn>();
+        c->key = keyOf(e->request);
+        c->tcp = std::make_shared<net::TcpConnection>(loop, fd);
+        e->conn = c;
+        send(e);
+    }
+
+    void send(const std::shared_ptr<Exchange>& e)
+    {
+        const ClientRequest& r = e->request;
+        std::string& out = e->out;
+        out.clear();
+        out.reserve(256 + r.body.size());
+        out += r.method;
+        out += ' ';
+        out += r.target.empty() ? "/" : r.target;
+        out += " HTTP/1.1\r\n";
+        bool hasHost = false, hasLength = false, hasConnection = false, hasTransfer = false;
+        for (const auto& [name, value] : r.headers) {
+            hasHost = hasHost || equalsNoCase(name, "host");
+            hasLength = hasLength || equalsNoCase(name, "content-length");
+            hasConnection = hasConnection || equalsNoCase(name, "connection");
+            hasTransfer = hasTransfer || equalsNoCase(name, "transfer-encoding");
+            out += name;
+            out += ": ";
+            out += value;
+            out += "\r\n";
+        }
+        if (!hasHost) {
+            out += "Host: ";
+            const bool v6 = r.host.find(':') != std::string::npos;
+            out += v6 ? "[" + r.host + "]" : r.host;
+            if (r.port != 80) {
+                out += ':';
+                out += std::to_string(r.port);
+            }
+            out += "\r\n";
+        }
+        if (!hasLength && !hasTransfer && (!r.body.empty() || r.method == "POST" || r.method == "PUT" || r.method == "PATCH")) {
+            out += "Content-Length: ";
+            out += std::to_string(r.body.size());
+            out += "\r\n";
+        }
+        if (!hasConnection)
+            out += r.keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+        out += "\r\n";
+        out += r.body;
+        e->keepConnection = r.keepAlive;
+        e->stage = Exchange::Stage::Head;
+        e->in.clear();
+        std::weak_ptr<Impl> weak = shared_from_this();
+        const std::uint64_t id = e->id;
+        e->conn->tcp->asyncWrite(reinterpret_cast<const unsigned char*>(out.data()), out.size(), [weak, id](net::IoResult res) {
+            auto self = weak.lock();
+            if (!self)
+                return;
+            const auto it = self->exchanges.find(id);
+            if (it == self->exchanges.end())
+                return;
+            if (!res.ok) {
+                self->connectionFailed(it->second, res.errorCode ? res.errorCode : EPIPE);
+                return;
+            }
+            self->readMore(it->second);
+        });
+    }
+
+    void readMore(const std::shared_ptr<Exchange>& e)
+    {
+        std::weak_ptr<Impl> weak = shared_from_this();
+        const std::uint64_t id = e->id;
+        e->conn->tcp->asyncRead(nullptr, 0, [weak, id](net::IoResult res) {
+            auto self = weak.lock();
+            if (!self)
+                return;
+            const auto it = self->exchanges.find(id);
+            if (it == self->exchanges.end())
+                return;
+            const std::shared_ptr<Exchange> ex = it->second;
+            if (!res.ok || res.bytes == 0) {
+                if (ex->stage == Exchange::Stage::Body && ex->body == Exchange::Body::UntilClose) {
+                    ex->keepConnection = false;
+                    self->finish(ex);
+                    return;
+                }
+                self->connectionFailed(ex, res.ok ? ECONNRESET : (res.errorCode ? res.errorCode : ECONNRESET));
+                return;
+            }
+            ex->gotBytes = true;
+            ex->in.append(reinterpret_cast<const char*>(res.data), res.bytes);
+            if (!self->parse(ex))
+                return;
+            if (ex->stage != Exchange::Stage::Done)
+                self->readMore(ex);
+        });
+    }
+
+    /// Parse what is in `e->in`: false when the exchange ended (finished or failed) here.
+    bool parse(const std::shared_ptr<Exchange>& e)
+    {
+        const std::uint64_t id = e->id;
+        if (e->stage == Exchange::Stage::Head) {
+            const std::size_t end = e->in.find("\r\n\r\n");
+            if (end == std::string::npos) {
+                if (e->in.size() > 64 * 1024) {
+                    fail(id, EPROTO, "The response head is too large", true);
+                    return false;
+                }
+                return true;
+            }
+            ClientResponseHead head;
+            const std::string_view text(e->in.data(), end);
+            std::size_t lineEnd = text.find("\r\n");
+            const std::string_view status = text.substr(0, lineEnd);
+            if (status.size() < 12 || status.compare(0, 5, "HTTP/") != 0) {
+                fail(id, EPROTO, "Bad response line", true);
+                return false;
+            }
+            const bool http10 = status.compare(0, 8, "HTTP/1.0") == 0;
+            head.status = std::atoi(std::string(status.substr(9, 3)).c_str());
+            if (status.size() > 13)
+                head.reason = std::string(status.substr(13));
+            std::size_t pos = lineEnd == std::string_view::npos ? text.size() : lineEnd + 2;
+            std::string_view contentLength, transferEncoding, connection;
+            while (pos < text.size()) {
+                std::size_t next = text.find("\r\n", pos);
+                if (next == std::string_view::npos)
+                    next = text.size();
+                const std::string_view line = text.substr(pos, next - pos);
+                const std::size_t colon = line.find(':');
+                if (colon != std::string_view::npos) {
+                    std::string_view value = line.substr(colon + 1);
+                    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+                        value.remove_prefix(1);
+                    while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+                        value.remove_suffix(1);
+                    const std::string_view name = line.substr(0, colon);
+                    head.headers.emplace_back(std::string(name), std::string(value));
+                    if (equalsNoCase(name, "content-length"))
+                        contentLength = value;
+                    else if (equalsNoCase(name, "transfer-encoding"))
+                        transferEncoding = value;
+                    else if (equalsNoCase(name, "connection"))
+                        connection = value;
+                }
+                pos = next + 2;
+            }
+            if (head.status >= 100 && head.status < 200 && head.status != 101) {
+                // An interim answer (100 Continue): the real one follows.
+                e->in.erase(0, end + 4);
+                return parse(e);
+            }
+            if (containsTokenNoCase(connection, "close") || (http10 && !containsTokenNoCase(connection, "keep-alive")))
+                e->keepConnection = false;
+            if (e->request.method == "HEAD" || head.status == 204 || head.status == 304 || head.status == 101) {
+                e->body = Exchange::Body::None;
+            } else if (containsTokenNoCase(transferEncoding, "chunked")) {
+                e->body = Exchange::Body::Chunked;
+                e->inChunkData = false;
+            } else if (!contentLength.empty()) {
+                e->body = Exchange::Body::Length;
+                e->remaining = std::strtoull(std::string(contentLength).c_str(), nullptr, 10);
+            } else {
+                e->body = Exchange::Body::UntilClose;
+                e->keepConnection = false;
+            }
+            // The views above point into the head: it goes only now.
+            e->in.erase(0, end + 4);
+            e->stage = Exchange::Stage::Body;
+            if (e->handlers.onHead)
+                e->handlers.onHead(std::move(head));
+            if (exchanges.find(id) == exchanges.end())
+                return false;  // canceled from the handler
+            if (e->body == Exchange::Body::None || (e->body == Exchange::Body::Length && e->remaining == 0)) {
+                finish(e);
+                return false;
+            }
+        }
+        if (e->stage != Exchange::Stage::Body)
+            return true;
+        switch (e->body) {
+            case Exchange::Body::Length: {
+                const std::size_t n = std::size_t(std::min<std::uint64_t>(e->remaining, e->in.size()));
+                if (n) {
+                    deliver(e, std::string_view(e->in.data(), n));
+                    if (exchanges.find(id) == exchanges.end())
+                        return false;
+                    e->in.erase(0, n);
+                    e->remaining -= n;
+                }
+                if (e->remaining == 0) {
+                    finish(e);
+                    return false;
+                }
+                return true;
+            }
+            case Exchange::Body::UntilClose:
+                if (!e->in.empty()) {
+                    deliver(e, e->in);
+                    if (exchanges.find(id) == exchanges.end())
+                        return false;
+                    e->in.clear();
+                }
+                return true;
+            case Exchange::Body::Chunked:
+                for (;;) {
+                    if (!e->inChunkData) {
+                        const std::size_t lineEnd = e->in.find("\r\n");
+                        if (lineEnd == std::string::npos)
+                            return true;
+                        const std::uint64_t size = std::strtoull(e->in.c_str(), nullptr, 16);
+                        if (size == 0) {
+                            // The last chunk, then trailers up to an empty line.
+                            const bool noTrailers = e->in.compare(lineEnd + 2, 2, "\r\n") == 0;
+                            const std::size_t trailersEnd = e->in.find("\r\n\r\n", lineEnd);
+                            if (!noTrailers && trailersEnd == std::string::npos)
+                                return true;
+                            e->in.erase(0, noTrailers ? lineEnd + 4 : trailersEnd + 4);
+                            finish(e);
+                            return false;
+                        }
+                        e->remaining = size;
+                        e->inChunkData = true;
+                        e->in.erase(0, lineEnd + 2);
+                    }
+                    if (e->in.empty())
+                        return true;
+                    const std::size_t n = std::size_t(std::min<std::uint64_t>(e->remaining, e->in.size()));
+                    deliver(e, std::string_view(e->in.data(), n));
+                    if (exchanges.find(id) == exchanges.end())
+                        return false;
+                    e->in.erase(0, n);
+                    e->remaining -= n;
+                    if (e->remaining > 0)
+                        return true;
+                    if (e->in.size() < 2)
+                        return true;  // the CRLF after the data comes with the next read
+                    e->in.erase(0, 2);
+                    e->inChunkData = false;
+                }
+            case Exchange::Body::None: break;
+        }
+        return true;
+    }
+
+    void deliver(const std::shared_ptr<Exchange>& e, std::string_view bytes)
+    {
+        if (e->handlers.onBody)
+            e->handlers.onBody(bytes);
+    }
+
+    void finish(const std::shared_ptr<Exchange>& e)
+    {
+        e->stage = Exchange::Stage::Done;
+        clearTimers(e);
+        exchanges.erase(e->id);
+        std::shared_ptr<Conn> c = std::move(e->conn);
+        if (c) {
+            --active[c->key];
+            if (e->keepConnection && e->in.empty() && c->tcp->isOpen() && !closed)
+                park(c);
+            else
+                c->tcp->close();
+            next(c->key);
+        }
+        const auto onEnd = std::move(e->handlers.onEnd);
+        if (onEnd)
+            onEnd();
+    }
+
+    void park(const std::shared_ptr<Conn>& c)
+    {
+        // A kept connection the server has closed meanwhile is found out when it is used again: a request on it that
+        // gets nothing back is sent once more on a new connection (connectionFailed).
+        idle[c->key].push_back(c);
+        std::weak_ptr<Impl> weak = shared_from_this();
+        std::weak_ptr<Conn> weakConn = c;
+        c->idleTimer = loop.addTimer(options.idleTimeout, [weak, weakConn] {
+            auto self = weak.lock();
+            auto conn = weakConn.lock();
+            if (self && conn) {
+                conn->idleTimer = 0;
+                self->drop(conn);
+            }
+        });
+    }
+
+    void drop(const std::shared_ptr<Conn>& c)
+    {
+        auto& pool = idle[c->key];
+        for (std::size_t i = 0; i < pool.size(); ++i)
+            if (pool[i] == c) {
+                pool.erase(pool.begin() + std::ptrdiff_t(i));
+                if (c->idleTimer)
+                    loop.cancelTimer(c->idleTimer);
+                c->idleTimer = 0;
+                c->tcp->close();
+                return;
+            }
+    }
+
+    void next(const std::string& key)
+    {
+        auto& queue = waiting[key];
+        if (queue.empty())
+            return;
+        const std::uint64_t id = queue.front();
+        queue.pop_front();
+        start(id);
+    }
+
+    /// The connection broke. A request sent on a kept connection that gave nothing back is sent once more on a new one.
+    void connectionFailed(const std::shared_ptr<Exchange>& e, int code)
+    {
+        if (e->conn && e->conn->reused && !e->gotBytes && !e->retried) {
+            e->retried = true;
+            e->conn->tcp->close();
+            e->conn.reset();
+            --active[keyOf(e->request)];
+            e->stage = Exchange::Stage::Waiting;
+            start(e->id);
+            return;
+        }
+        fail(e->id, code, std::strerror(code), false);
+    }
+
+    void clearTimers(const std::shared_ptr<Exchange>& e)
+    {
+        if (e->timeoutTimer)
+            loop.cancelTimer(e->timeoutTimer);
+        if (e->connectTimer)
+            loop.cancelTimer(e->connectTimer);
+        e->timeoutTimer = e->connectTimer = 0;
+        if (e->connectWatch)
+            e->connectWatch->stop();
+        if (e->connectFd >= 0) {
+            ::close(e->connectFd);
+            e->connectFd = -1;
+        }
+    }
+
+    /// End an exchange with an error. `fromTimer` or a cancel: the handler runs on a posted task, not on this frame.
+    void fail(std::uint64_t id, int code, std::string message, bool deferred)
+    {
+        const auto it = exchanges.find(id);
+        if (it == exchanges.end())
+            return;
+        const std::shared_ptr<Exchange> e = it->second;
+        exchanges.erase(it);
+        const Exchange::Stage stage = e->stage;
+        e->stage = Exchange::Stage::Done;
+        clearTimers(e);
+        const std::string key = keyOf(e->request);
+        if (e->conn) {
+            e->conn->tcp->close();
+            e->conn.reset();
+        }
+        // A request that waited for a connection, or whose start had not run yet, held no slot.
+        if (stage != Exchange::Stage::Waiting)
+            --active[key];
+        auto& queue = waiting[key];
+        for (auto q = queue.begin(); q != queue.end(); ++q)
+            if (*q == id) {
+                queue.erase(q);
+                break;
+            }
+        auto onError = std::move(e->handlers.onError);
+        if (onError) {
+            if (deferred)
+                loop.post([onError, code, message] { onError(code, message); });
+            else
+                onError(code, message);
+        }
+        next(key);
+    }
+};
+
+Client::Client(net::IoLoop& loop, ClientOptions options) : impl_(std::make_shared<Impl>(loop, options)) {}
+
+Client::~Client()
+{
+    impl_->closed = true;
+    for (auto& [key, pool] : impl_->idle)
+        for (auto& c : pool) {
+            if (c->idleTimer)
+                impl_->loop.cancelTimer(c->idleTimer);
+            c->tcp->close();
+        }
+    impl_->idle.clear();
+    std::vector<std::uint64_t> ids;
+    for (auto& [id, e] : impl_->exchanges)
+        ids.push_back(id);
+    for (std::uint64_t id : ids) {
+        const auto it = impl_->exchanges.find(id);
+        if (it == impl_->exchanges.end())
+            continue;
+        it->second->handlers = ClientHandlers{};
+        impl_->fail(id, ECANCELED, "The client was destroyed", false);
+    }
+    if (impl_->resolver)
+        impl_->resolver->shutdown();
+}
+
+std::uint64_t Client::request(ClientRequest request, ClientHandlers handlers)
+{
+    auto e = std::make_shared<Exchange>();
+    e->id = impl_->nextId++;
+    e->request = std::move(request);
+    e->handlers = std::move(handlers);
+    impl_->exchanges[e->id] = e;
+    std::weak_ptr<Impl> weak = impl_;
+    const std::uint64_t id = e->id;
+    impl_->loop.post([weak, id] {
+        if (auto self = weak.lock())
+            self->start(id);
+    });
+    return id;
+}
+
+void Client::cancel(std::uint64_t id) { impl_->fail(id, ECANCELED, "The request was canceled", true); }
+
+void Client::closeIdle()
+{
+    for (auto& [key, pool] : impl_->idle) {
+        for (auto& c : pool) {
+            if (c->idleTimer)
+                impl_->loop.cancelTimer(c->idleTimer);
+            c->idleTimer = 0;
+            c->tcp->close();
+        }
+        pool.clear();
+    }
+}
+
+Client::Stats Client::stats() const
+{
+    Stats s;
+    s.active = impl_->exchanges.size();
+    for (const auto& [key, pool] : impl_->idle)
+        s.idle += pool.size();
+    s.connects = impl_->connects;
+    s.reused = impl_->reused;
+    return s;
+}
+
+}  // namespace http
