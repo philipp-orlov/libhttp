@@ -110,10 +110,15 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         const std::shared_ptr<Exchange> e = it->second;
         if (e->request.timeout.count() > 0 && !e->timeoutTimer) {
             std::weak_ptr<Impl> weak = shared_from_this();
-            e->timeoutTimer = loop.addTimer(e->request.timeout, [weak, id] {
-                if (auto self = weak.lock())
-                    self->fail(id, ETIMEDOUT, "The request timed out", true);
-            });
+            try {
+                e->timeoutTimer = loop.addTimer(e->request.timeout, [weak, id] {
+                    if (auto self = weak.lock())
+                        self->fail(id, ETIMEDOUT, "The request timed out", true);
+                });
+            } catch (const std::exception&) {
+                fail(id, ENOBUFS, "No timer is free for the request's timeout", true);
+                return;
+            }
         }
         const std::string key = keyOf(e->request);
         auto& pool = idle[key];
@@ -266,10 +271,14 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             }
             self->connected(ex, cfd);
         });
-        e->connectTimer = loop.addTimer(options.connectTimeout, [weak, id] {
-            if (auto self = weak.lock())
-                self->fail(id, ETIMEDOUT, "Connection timed out", true);
-        });
+        try {
+            e->connectTimer = loop.addTimer(options.connectTimeout, [weak, id] {
+                if (auto self = weak.lock())
+                    self->fail(id, ETIMEDOUT, "Connection timed out", true);
+            });
+        } catch (const std::exception&) {
+            // The loop's timer slots are all taken: the connect goes on without its own timeout (the system's applies).
+        }
     }
 
     void connected(const std::shared_ptr<Exchange>& e, int fd)
@@ -551,14 +560,18 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         idle[c->key].push_back(c);
         std::weak_ptr<Impl> weak = shared_from_this();
         std::weak_ptr<Conn> weakConn = c;
-        c->idleTimer = loop.addTimer(options.idleTimeout, [weak, weakConn] {
-            auto self = weak.lock();
-            auto conn = weakConn.lock();
-            if (self && conn) {
-                conn->idleTimer = 0;
-                self->drop(conn);
-            }
-        });
+        try {
+            c->idleTimer = loop.addTimer(options.idleTimeout, [weak, weakConn] {
+                auto self = weak.lock();
+                auto conn = weakConn.lock();
+                if (self && conn) {
+                    conn->idleTimer = 0;
+                    self->drop(conn);
+                }
+            });
+        } catch (const std::exception&) {
+            drop(c);  // no timer to close it later: not kept
+        }
     }
 
     void drop(const std::shared_ptr<Conn>& c)
