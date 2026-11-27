@@ -2081,8 +2081,10 @@ Server::Server(ServerConfig config) : config_(std::move(config))
 
     if (config_.tls) {
         tls_ = std::make_unique<internal::ServerTls>();
-        tls_->context =
-            internal::makeTlsContext(config_.tls->certificateFile, config_.tls->privateKeyFile);
+        tls_->context = config_.tls->certificateFile.empty()
+                            ? internal::makeTlsContextFromPem(config_.tls->certificatePem, config_.tls->privateKeyPem,
+                                                              config_.tls->passphrase)
+                            : internal::makeTlsContext(config_.tls->certificateFile, config_.tls->privateKeyFile);
     }
     if (!config_.maxConnectionsPerLoop || !config_.workerQueueCapacity ||
         !config_.reactorTaskCapacity ||
@@ -2533,6 +2535,14 @@ void Server::detach()
 uint16_t Server::boundPort() const
 {
     for (const auto& l : listeners_)
+        if (l)
+            return l->localPort();
+    return 0;
+}
+
+uint16_t Server::boundTlsPort() const
+{
+    for (const auto& l : tlsListeners_)
         if (l)
             return l->localPort();
     return 0;

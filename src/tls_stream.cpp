@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/x509v3.h>
 
 namespace http::internal {
@@ -67,6 +68,9 @@ int selectProtocol(SSL*, const unsigned char** output, unsigned char* outputLeng
 }
 }  // namespace
 
+/// The server context's settings after its certificate and key.
+static void finishServerContext(SSL_CTX* context);
+
 TlsContext makeTlsContext(const std::string& certificate, const std::string& privateKey)
 {
     TlsContext context(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
@@ -79,13 +83,52 @@ TlsContext makeTlsContext(const std::string& certificate, const std::string& pri
         SSL_CTX_use_PrivateKey_file(context.get(), privateKey.c_str(), SSL_FILETYPE_PEM) != 1 ||
         SSL_CTX_check_private_key(context.get()) != 1)
         throw std::runtime_error("invalid TLS certificate or private key configuration");
+    finishServerContext(context.get());
+    return context;
+}
 
-    SSL_CTX_set_options(context.get(), SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
+TlsContext makeTlsContextFromPem(const std::string& certificatePem, const std::string& privateKeyPem,
+                                 const std::string& passphrase)
+{
+    TlsContext context(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    if (!context)
+        throw std::runtime_error("cannot create TLS context");
+    using Bio = std::unique_ptr<BIO, decltype(&BIO_free)>;
+    Bio certificates(BIO_new_mem_buf(certificatePem.data(), int(certificatePem.size())), BIO_free);
+    Bio key(BIO_new_mem_buf(privateKeyPem.data(), int(privateKeyPem.size())), BIO_free);
+    if (!certificates || !key)
+        throw std::runtime_error("cannot create TLS context");
+    std::unique_ptr<X509, decltype(&X509_free)> leaf(PEM_read_bio_X509_AUX(certificates.get(), nullptr, nullptr, nullptr),
+                                                      X509_free);
+    bool ok = leaf && SSL_CTX_set_min_proto_version(context.get(), TLS1_2_VERSION) == 1 &&
+              SSL_CTX_use_certificate(context.get(), leaf.get()) == 1;
+    // The rest of the chain, in order.
+    while (ok) {
+        X509* next = PEM_read_bio_X509(certificates.get(), nullptr, nullptr, nullptr);
+        if (!next)
+            break;
+        if (SSL_CTX_add0_chain_cert(context.get(), next) != 1) {
+            X509_free(next);
+            ok = false;
+        }
+    }
+    ERR_clear_error();  // the end of the chain reads as an error
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(
+        ok ? PEM_read_bio_PrivateKey(key.get(), nullptr, nullptr, const_cast<char*>(passphrase.c_str())) : nullptr,
+        EVP_PKEY_free);
+    if (!ok || !pkey || SSL_CTX_use_PrivateKey(context.get(), pkey.get()) != 1 || SSL_CTX_check_private_key(context.get()) != 1)
+        throw std::runtime_error("invalid TLS certificate or private key configuration");
+    finishServerContext(context.get());
+    return context;
+}
+
+static void finishServerContext(SSL_CTX* context)
+{
+    SSL_CTX_set_options(context, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
     // The SSL's own record buffers (about 34 KiB together) go back to the heap
     // whenever they are empty, so an idle connection does not keep them.
-    SSL_CTX_set_mode(context.get(), SSL_MODE_RELEASE_BUFFERS);
-    SSL_CTX_set_alpn_select_cb(context.get(), selectProtocol, nullptr);
-    return context;
+    SSL_CTX_set_mode(context, SSL_MODE_RELEASE_BUFFERS);
+    SSL_CTX_set_alpn_select_cb(context, selectProtocol, nullptr);
 }
 
 TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile)
@@ -433,6 +476,11 @@ void TlsStream::close()
 namespace http::internal {
 
 TlsContext makeTlsContext(const std::string&, const std::string&)
+{
+    throw std::runtime_error("TLS support not compiled in (built with HTTP_WITH_SSL=OFF)");
+}
+
+TlsContext makeTlsContextFromPem(const std::string&, const std::string&, const std::string&)
 {
     throw std::runtime_error("TLS support not compiled in (built with HTTP_WITH_SSL=OFF)");
 }

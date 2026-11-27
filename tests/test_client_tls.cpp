@@ -3,8 +3,10 @@
 
 // http::Client over https against http::Server's TLS listener on the same loop: a trusted certificate by host name
 // and by address, keep-alive over TLS, a large body both ways, and the refusals: the system's roots (a self-signed
-// certificate), a certificate for another name, and verification turned off.
+// certificate), a certificate for another name, and verification turned off. One server takes its certificate as PEM
+// text and port 0 (`boundTlsPort`).
 #include <cerrno>
+#include <cstdio>
 #include <string>
 
 #include "http/client.hpp"
@@ -44,17 +46,40 @@ struct TlsServer
     http::ServerConfig config;
     std::unique_ptr<http::Server> server;
 
-    explicit TlsServer(const testsupport::Pki& pki)
+    std::uint16_t port = 0;
+
+    static std::string readFile(const char* path)
+    {
+        std::string out;
+        if (FILE* f = std::fopen(path, "rb")) {
+            char buffer[4096];
+            for (std::size_t n; (n = std::fread(buffer, 1, sizeof buffer, f)) > 0;)
+                out.append(buffer, n);
+            std::fclose(f);
+        }
+        return out;
+    }
+
+    explicit TlsServer(const testsupport::Pki& pki, bool fromPem = false)
     {
         config.host = "127.0.0.1";
         config.port = 0;
         config.tls = http::TlsConfig{testsupport::freePort(), pki.certificate, pki.key};
+        if (fromPem) {
+            config.httpEnabled = false;
+            config.tls->port = 0;
+            config.tls->certificateFile.clear();
+            config.tls->privateKeyFile.clear();
+            config.tls->certificatePem = readFile(pki.certificate);
+            config.tls->privateKeyPem = readFile(pki.key);
+        }
         server = std::make_unique<http::Server>(config);
         server->onGet("/hello", [](http::HttpContext& c) { c.text("hello over tls"); });
         server->onPost("/echo", [](http::HttpContext& c) {
             c.bytes(c.request().body.data(), c.request().body.size(), "application/octet-stream");
         });
         server->attach(loop);
+        port = server->boundTlsPort();
     }
     ~TlsServer() { server->detach(); }
 
@@ -63,7 +88,7 @@ struct TlsServer
         Result r;
         http::ClientRequest q;
         q.host = host;
-        q.port = config.tls->port;
+        q.port = port;
         q.tls = true;
         q.target = target;
         if (!body.empty()) {
@@ -96,6 +121,20 @@ TEST(httpsWithATrustedCertificate)
     const auto stats = client.stats();
     CHECK_EQ(stats.connects, std::uint64_t(2));  // localhost once, kept; 127.0.0.1 is another host
     CHECK_EQ(stats.reused, std::uint64_t(1));
+}
+
+TEST(aServerWithItsCertificateAsPemText)
+{
+    testsupport::Pki pki;
+    TlsServer s(pki, true);
+    CHECK(s.port != 0);
+    CHECK_EQ(s.server->boundPort(), std::uint16_t(0));
+    http::ClientOptions o;
+    o.caFile = pki.certificate;
+    http::Client client(s.loop, o);
+    Result r = s.get(client, "localhost");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(r.body, std::string("hello over tls"));
 }
 
 TEST(httpsRefusesWhatItCannotTrust)

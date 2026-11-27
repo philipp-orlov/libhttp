@@ -36,6 +36,10 @@ struct TlsConfig
     uint16_t port = 8443;
     std::string certificateFile;
     std::string privateKeyFile;
+    /// The certificate chain and the key as PEM text, in place of the files (when `certificateFile` is empty).
+    std::string certificatePem;
+    std::string privateKeyPem;
+    std::string passphrase;  ///< of an encrypted key given as PEM text
 };
 
 struct ServerConfig
@@ -233,6 +237,8 @@ public:
     void detach();
     // The port of the HTTP listener: the one the system chose when port 0 was asked. 0 before listening.
     uint16_t boundPort() const;
+    /// The same for the HTTPS listener.
+    uint16_t boundTlsPort() const;
 
     const ServerConfig& config() const { return config_; }
     BufferPool::Stats bufferStats() const { return buffers_.stats(); }

@@ -23,6 +23,9 @@ using TlsContext = std::shared_ptr<SSL_CTX>;
 using TlsContext = std::shared_ptr<void>;
 #endif
 TlsContext makeTlsContext(const std::string& certificate, const std::string& privateKey);
+/// The same from PEM text: the certificate chain (the leaf first), and the key, encrypted with `passphrase` or not.
+TlsContext makeTlsContextFromPem(const std::string& certificatePem, const std::string& privateKeyPem,
+                                 const std::string& passphrase);
 /// A context for client connections: TLS 1.2 or later, the peer's certificate checked against `caFile` (a PEM bundle)
 /// or the system's roots when it is empty, or not checked at all with `verifyPeer` false.
 TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile);
