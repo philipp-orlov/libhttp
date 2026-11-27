@@ -16,6 +16,7 @@
 #include <deque>
 #include <map>
 
+#include "http/internal/tls_stream.hpp"
 #include "http/thread_pool.hpp"
 
 namespace http {
@@ -60,8 +61,32 @@ struct Conn
 {
     std::string key;
     std::shared_ptr<net::TcpConnection> tcp;
+    std::shared_ptr<internal::TlsStream> tls;  ///< https: the bytes go through it
     std::uint64_t idleTimer = 0;
     bool reused = false;
+
+    bool isOpen() const { return tls ? tls->isOpen() : tcp->isOpen(); }
+    void write(const unsigned char* data, std::size_t size, net::IoCallback done)
+    {
+        if (tls)
+            tls->asyncWrite(data, size, std::move(done));
+        else
+            tcp->asyncWrite(data, size, std::move(done));
+    }
+    void read(net::IoCallback done)
+    {
+        if (tls)
+            tls->asyncRead(nullptr, 0, std::move(done));
+        else
+            tcp->asyncRead(nullptr, 0, std::move(done));
+    }
+    void close()
+    {
+        if (tls)
+            tls->close();
+        else
+            tcp->close();
+    }
 };
 
 struct Exchange
@@ -97,10 +122,14 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
     std::uint64_t nextId = 1;
     std::uint64_t connects = 0, reused = 0;
     bool closed = false;
+    internal::TlsContext tlsContext;  ///< made with the first https request
 
     Impl(net::IoLoop& l, ClientOptions o) : loop(l), options(o) {}
 
-    static std::string keyOf(const ClientRequest& r) { return r.host + ":" + std::to_string(r.port); }
+    static std::string keyOf(const ClientRequest& r)
+    {
+        return (r.tls ? "https:" : "") + r.host + ":" + std::to_string(r.port);
+    }
 
     void start(std::uint64_t id)
     {
@@ -128,7 +157,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             if (c->idleTimer)
                 loop.cancelTimer(c->idleTimer);
             c->idleTimer = 0;
-            if (!c->tcp->isOpen())
+            if (!c->isOpen())
                 continue;
             c->reused = true;
             ++reused;
@@ -287,6 +316,17 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         c->key = keyOf(e->request);
         c->tcp = std::make_shared<net::TcpConnection>(loop, fd);
         e->conn = c;
+        if (e->request.tls) {
+            try {
+                if (!tlsContext)
+                    tlsContext = internal::makeClientTlsContext(options.verifyPeer, options.caFile);
+                c->tls = std::make_shared<internal::TlsStream>(c->tcp, tlsContext, e->request.host);
+            } catch (const std::exception& error) {
+                c->close();
+                fail(e->id, EPROTO, error.what(), false);
+                return;
+            }
+        }
         send(e);
     }
 
@@ -315,7 +355,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             out += "Host: ";
             const bool v6 = r.host.find(':') != std::string::npos;
             out += v6 ? "[" + r.host + "]" : r.host;
-            if (r.port != 80) {
+            if (r.port != (r.tls ? 443 : 80)) {
                 out += ':';
                 out += std::to_string(r.port);
             }
@@ -335,7 +375,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         e->in.clear();
         std::weak_ptr<Impl> weak = shared_from_this();
         const std::uint64_t id = e->id;
-        e->conn->tcp->asyncWrite(reinterpret_cast<const unsigned char*>(out.data()), out.size(), [weak, id](net::IoResult res) {
+        e->conn->write(reinterpret_cast<const unsigned char*>(out.data()), out.size(), [weak, id](net::IoResult res) {
             auto self = weak.lock();
             if (!self)
                 return;
@@ -354,7 +394,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
     {
         std::weak_ptr<Impl> weak = shared_from_this();
         const std::uint64_t id = e->id;
-        e->conn->tcp->asyncRead(nullptr, 0, [weak, id](net::IoResult res) {
+        e->conn->read([weak, id](net::IoResult res) {
             auto self = weak.lock();
             if (!self)
                 return;
@@ -542,10 +582,10 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         std::shared_ptr<Conn> c = std::move(e->conn);
         if (c) {
             --active[c->key];
-            if (e->keepConnection && e->in.empty() && c->tcp->isOpen() && !closed)
+            if (e->keepConnection && e->in.empty() && c->isOpen() && !closed)
                 park(c);
             else
-                c->tcp->close();
+                c->close();
             next(c->key);
         }
         const auto onEnd = std::move(e->handlers.onEnd);
@@ -583,7 +623,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                 if (c->idleTimer)
                     loop.cancelTimer(c->idleTimer);
                 c->idleTimer = 0;
-                c->tcp->close();
+                c->close();
                 return;
             }
     }
@@ -603,12 +643,19 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
     {
         if (e->conn && e->conn->reused && !e->gotBytes && !e->retried) {
             e->retried = true;
-            e->conn->tcp->close();
+            e->conn->close();
             e->conn.reset();
             --active[keyOf(e->request)];
             e->stage = Exchange::Stage::Waiting;
             start(e->id);
             return;
+        }
+        if (e->conn && e->conn->tls && !e->gotBytes) {
+            const std::string why = e->conn->tls->verifyError();
+            if (!why.empty()) {
+                fail(e->id, EPROTO, "certificate verify failed: " + why, false);
+                return;
+            }
         }
         fail(e->id, code, std::strerror(code), false);
     }
@@ -641,7 +688,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         clearTimers(e);
         const std::string key = keyOf(e->request);
         if (e->conn) {
-            e->conn->tcp->close();
+            e->conn->close();
             e->conn.reset();
         }
         // A request that waited for a connection, or whose start had not run yet, held no slot.
@@ -673,7 +720,7 @@ Client::~Client()
         for (auto& c : pool) {
             if (c->idleTimer)
                 impl_->loop.cancelTimer(c->idleTimer);
-            c->tcp->close();
+            c->close();
         }
     impl_->idle.clear();
     std::vector<std::uint64_t> ids;
@@ -715,7 +762,7 @@ void Client::closeIdle()
             if (c->idleTimer)
                 impl_->loop.cancelTimer(c->idleTimer);
             c->idleTimer = 0;
-            c->tcp->close();
+            c->close();
         }
         pool.clear();
     }

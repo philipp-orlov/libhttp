@@ -8,7 +8,8 @@
 // then the end, or an error. Names are resolved on a small thread pool of the client's own; a numeric address
 // needs none. Redirects, cookies, decompression and the other rules of fetch are the caller's.
 //
-// Plain http only for now: https needs a client mode of the TLS layer (match-bun.md T2-03, step 6).
+// https (`ClientRequest::tls`) goes through the TLS layer's client mode: TLS 1.2 or later, SNI, and the certificate
+// checked against the system's roots and the host name unless `verifyPeer` is off.
 #pragma once
 
 #include <chrono>
@@ -30,13 +31,16 @@ struct ClientOptions
     std::chrono::milliseconds idleTimeout{30000};   ///< an idle kept connection closes after this
     std::chrono::milliseconds connectTimeout{30000};
     unsigned resolverThreads = 2;
+    bool verifyPeer = true;  ///< https: check the server's certificate and name
+    std::string caFile;      ///< https: a PEM bundle of trusted roots; empty for the system's
 };
 
 struct ClientRequest
 {
     std::string method = "GET";
     std::string host;           ///< a name or a numeric address (IPv6 without brackets)
-    std::uint16_t port = 80;
+    std::uint16_t port = 80;    ///< 443 for https, as a rule
+    bool tls = false;           ///< https
     std::string target = "/";   ///< path and query
     std::vector<std::pair<std::string, std::string>> headers;  ///< Host and Content-Length are added when missing
     std::string body;

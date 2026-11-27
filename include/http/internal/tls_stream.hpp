@@ -23,11 +23,15 @@ using TlsContext = std::shared_ptr<SSL_CTX>;
 using TlsContext = std::shared_ptr<void>;
 #endif
 TlsContext makeTlsContext(const std::string& certificate, const std::string& privateKey);
+/// A context for client connections: TLS 1.2 or later, the peer's certificate checked against `caFile` (a PEM bundle)
+/// or the system's roots when it is empty, or not checked at all with `verifyPeer` false.
+TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile);
 
 class TlsStream : public std::enable_shared_from_this<TlsStream>
 {
 public:
-    TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context);
+    /// A server connection; with `serverName`, a client one to that host (SNI, and the certificate must name it).
+    TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context, const std::string& serverName = {});
     ~TlsStream();
     void asyncRead(unsigned char* buffer, size_t capacity, IoCallback callback);
     void asyncWrite(const unsigned char* data, size_t length, IoCallback callback);
@@ -36,7 +40,10 @@ public:
     size_t tryWrite(const unsigned char* head, size_t headLength, const unsigned char* body,
                     size_t bodyLength);
     void close();
+    bool isOpen() const { return connection_->isOpen(); }
     const std::string& peerAddress() const { return connection_->peerAddress(); }
+    /// Why the peer's certificate was refused, or empty: for the error of a client whose handshake failed.
+    std::string verifyError() const;
 
 private:
 #ifdef HTTP_WITH_SSL

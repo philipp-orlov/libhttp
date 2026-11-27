@@ -5,9 +5,12 @@
 
 #ifdef HTTP_WITH_SSL
 
+#include <arpa/inet.h>
+
 #include <algorithm>
 #include <stdexcept>
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
 
 namespace http::internal {
 namespace {
@@ -85,7 +88,40 @@ TlsContext makeTlsContext(const std::string& certificate, const std::string& pri
     return context;
 }
 
-TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context)
+TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile)
+{
+    TlsContext context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    if (!context)
+        throw std::runtime_error("cannot create TLS context");
+    SSL_CTX_set_min_proto_version(context.get(), TLS1_2_VERSION);
+    SSL_CTX_set_options(context.get(), SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
+#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF  // a server that closes without close_notify ends the stream, as plain TCP would
+    SSL_CTX_set_options(context.get(), SSL_OP_IGNORE_UNEXPECTED_EOF);
+#endif
+    SSL_CTX_set_mode(context.get(), SSL_MODE_RELEASE_BUFFERS);
+    static const unsigned char kAlpn[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    SSL_CTX_set_alpn_protos(context.get(), kAlpn, sizeof kAlpn);
+    if (verifyPeer) {
+        SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
+        const int loaded = caFile.empty() ? SSL_CTX_set_default_verify_paths(context.get())
+                                          : SSL_CTX_load_verify_locations(context.get(), caFile.c_str(), nullptr);
+        if (loaded != 1)
+            throw std::runtime_error("cannot load the trusted certificates");
+    } else {
+        SSL_CTX_set_verify(context.get(), SSL_VERIFY_NONE, nullptr);
+    }
+    return context;
+}
+
+std::string TlsStream::verifyError() const
+{
+    if (!ssl_)
+        return {};
+    const long result = SSL_get_verify_result(ssl_.get());
+    return result == X509_V_OK ? std::string() : std::string(X509_verify_cert_error_string(result));
+}
+
+TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context, const std::string& serverName)
     : connection_(std::move(connection))
 {
     if (!context)
@@ -100,7 +136,22 @@ TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext
     BIO_set_mem_eof_return(input.get(), -1);
     BIO_set_mem_eof_return(output.get(), -1);
     SSL_set_bio(ssl_.get(), input.release(), output.release());
-    SSL_set_accept_state(ssl_.get());
+    if (serverName.empty()) {
+        SSL_set_accept_state(ssl_.get());
+        return;
+    }
+    // A client: the certificate must name the host (an address literal: carry it as an IP entry), and the name goes
+    // in the hello (SNI) unless it is an address.
+    in6_addr probe;
+    const bool literal = ::inet_pton(AF_INET, serverName.c_str(), &probe) == 1 ||
+                         ::inet_pton(AF_INET6, serverName.c_str(), &probe) == 1;
+    const int set = literal ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_.get()), serverName.c_str())
+                            : SSL_set1_host(ssl_.get(), serverName.c_str());
+    if (set != 1)
+        throw std::runtime_error("cannot set the expected host name");
+    if (!literal)
+        SSL_set_tlsext_host_name(ssl_.get(), serverName.c_str());
+    SSL_set_connect_state(ssl_.get());
 }
 
 TlsStream::~TlsStream()
@@ -386,9 +437,16 @@ TlsContext makeTlsContext(const std::string&, const std::string&)
     throw std::runtime_error("TLS support not compiled in (built with HTTP_WITH_SSL=OFF)");
 }
 
-TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext&)
+TlsContext makeClientTlsContext(bool, const std::string&)
+{
+    throw std::runtime_error("TLS support not compiled in (built with HTTP_WITH_SSL=OFF)");
+}
+
+TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext&, const std::string&)
     : connection_(std::move(connection))
 {}
+
+std::string TlsStream::verifyError() const { return {}; }
 
 TlsStream::~TlsStream()
 {
