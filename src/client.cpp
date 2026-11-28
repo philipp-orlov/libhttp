@@ -81,6 +81,12 @@ struct Conn
         else
             tcp->asyncRead(nullptr, 0, std::move(done));
     }
+    /// What the socket takes of `data` right now, with nothing queued and no callback (0 through TLS). Only while no
+    /// write is in flight.
+    std::size_t tryWrite(const unsigned char* data, std::size_t size)
+    {
+        return tls ? tls->tryWrite(data, size, nullptr, 0) : tcp->tryWrite(data, size, nullptr, 0);
+    }
     void close()
     {
         if (tls)
@@ -554,6 +560,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
     };
     std::map<std::uint64_t, std::shared_ptr<Socket>> sockets;
     std::uint64_t maskState = 0;
+    std::string frameScratch;  ///< the frame `webSocketSend` hands to the socket at once
 
     /// Masking keys: xorshift from a seed the system gave (RFC 6455 asks keys a peer cannot guess ahead).
     std::uint32_t maskKey()
@@ -621,7 +628,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
 
     void readSocket(const std::shared_ptr<Socket>& s)
     {
-        std::weak_ptr<Impl> weak = shared_from_this();
+        std::weak_ptr<Impl> weak = weak_from_this();
         const std::uint64_t id = s->id;
         s->conn->read([weak, id](net::IoResult res) {
             auto self = weak.lock();
@@ -1081,9 +1088,27 @@ bool Client::webSocketSend(std::uint64_t id, std::string_view data, bool binary)
     const auto it = impl_->sockets.find(id);
     if (it == impl_->sockets.end() || it->second->closeSent)
         return false;
-    std::string frame;
-    impl_->appendMasked(binary ? WsOpcode::Binary : WsOpcode::Text, data, frame);
-    impl_->queue(it->second, frame);
+    Impl::Socket& s = *it->second;
+    const WsOpcode opcode = binary ? WsOpcode::Binary : WsOpcode::Text;
+    if (!s.writing.empty() || !s.out.empty() || !s.conn) {
+        // Behind the write in flight, which sends the queue when it completes.
+        impl_->appendMasked(opcode, data, s.out);
+        if (s.writing.empty())
+            impl_->flushSocket(it->second);
+        return true;
+    }
+    // Nothing is queued or in flight (the common case): the frame goes to the socket now, from a buffer kept for
+    // this, with no callback. What the socket does not take is queued.
+    std::string& frame = impl_->frameScratch;
+    frame.clear();
+    impl_->appendMasked(opcode, data, frame);
+    const std::size_t sent = s.conn->tryWrite(reinterpret_cast<const unsigned char*>(frame.data()), frame.size());
+    if (sent < frame.size()) {
+        s.out.append(frame, sent, std::string::npos);
+        impl_->flushSocket(it->second);
+    }
+    if (frame.capacity() > 64 * 1024)
+        std::string().swap(frame);  // a large message does not stay in memory
     return true;
 }
 
