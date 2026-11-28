@@ -124,7 +124,15 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
     std::map<std::string, std::size_t> active;  ///< connections in use or being opened, by host
     std::map<std::string, std::deque<std::uint64_t>> waiting;
     std::uint64_t nextId = 1;
-    std::uint64_t connects = 0, reused = 0;
+    std::uint64_t connects = 0, reused = 0, lookups = 0;
+    struct Resolved
+    {
+        sockaddr_storage address{};
+        socklen_t length = 0;
+        std::chrono::steady_clock::time_point until;
+    };
+    std::map<std::string, Resolved> dns;                          ///< host:port -> its address, until `dnsTtl` is up
+    std::map<std::string, std::vector<std::uint64_t>> resolving;  ///< host:port being looked up -> exchanges waiting
     bool closed = false;
     internal::TlsContext tlsContext;  ///< made with the first https request
 
@@ -189,26 +197,47 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             connectTo(e, address, length);
             return;
         }
+        const std::string key = host + ":" + std::to_string(port);
+        if (options.dnsTtl.count() > 0) {
+            const auto known = dns.find(key);
+            if (known != dns.end() && std::chrono::steady_clock::now() < known->second.until) {
+                connectTo(e, known->second.address, known->second.length);
+                return;
+            }
+        }
+        // One lookup at a time for a name: the exchanges that ask meanwhile wait for its answer.
+        std::vector<std::uint64_t>& waiters = resolving[key];
+        waiters.push_back(e->id);
+        if (waiters.size() > 1)
+            return;
+        ++lookups;
         if (!resolver)
             resolver = std::make_unique<ThreadPool>(options.resolverThreads ? options.resolverThreads : 1, 1024);
         std::weak_ptr<Impl> weak = shared_from_this();
-        const std::uint64_t id = e->id;
-        resolver->enqueue([weak, host, port, id, &loop = this->loop] {
+        resolver->enqueue([weak, host, port, key, &loop = this->loop] {
             sockaddr_storage address{};
             socklen_t length = 0;
             const int rc = net::resolveAddress(host, port, address, length);
-            loop.post([weak, id, rc, address, length] {
+            loop.post([weak, key, rc, address, length] {
                 auto self = weak.lock();
                 if (!self)
                     return;
-                const auto it = self->exchanges.find(id);
-                if (it == self->exchanges.end())
+                const auto w = self->resolving.find(key);
+                if (w == self->resolving.end())
                     return;
-                if (rc != 0) {
-                    self->fail(id, EHOSTUNREACH, std::string("Unable to resolve the host: ") + ::gai_strerror(rc), false);
-                    return;
+                const std::vector<std::uint64_t> ids = std::move(w->second);
+                self->resolving.erase(w);
+                if (rc == 0 && self->options.dnsTtl.count() > 0)
+                    self->dns[key] = Resolved{address, length, std::chrono::steady_clock::now() + self->options.dnsTtl};
+                for (const std::uint64_t id : ids) {
+                    const auto it = self->exchanges.find(id);
+                    if (it == self->exchanges.end())
+                        continue;  // canceled meanwhile
+                    if (rc != 0)
+                        self->fail(id, EHOSTUNREACH, std::string("Unable to resolve the host: ") + ::gai_strerror(rc), false);
+                    else
+                        self->connectTo(it->second, address, length);
                 }
-                self->connectTo(it->second, address, length);
             });
         });
     }
@@ -1082,6 +1111,7 @@ Client::Stats Client::stats() const
         s.idle += pool.size();
     s.connects = impl_->connects;
     s.reused = impl_->reused;
+    s.lookups = impl_->lookups;
     return s;
 }
 

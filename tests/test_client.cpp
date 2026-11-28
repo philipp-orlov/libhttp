@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <string>
@@ -138,6 +139,38 @@ TEST(getAndPostAgainstAServerOnTheSameLoopWithKeepAlive)
     const auto s = client.stats();
     CHECK_EQ(s.connects, std::uint64_t(1));
     CHECK_EQ(s.reused, std::uint64_t(2));
+    server.detach();
+}
+
+TEST(oneLookupServesManyConnections)
+{
+    // Eight requests at once to a name: eight connections, one lookup; later ones use the cached address. ("localhost."
+    // goes through the resolver, as "localhost" does not.)
+    net::IoLoop loop;
+    http::ServerConfig config;
+    config.host = "127.0.0.1";
+    config.port = 0;
+    http::Server server(config);
+    server.onGet("/hello", [](http::HttpContext& c) { c.text("hello"); });
+    server.attach(loop);
+    http::Client client(loop);
+    std::vector<Result> results(8);
+    http::ClientRequest r;
+    r.host = "localhost.";
+    r.port = server.boundPort();
+    r.target = "/hello";
+    for (Result& res : results)
+        client.request(r, collect(res));
+    runUntil(loop, [&] { return std::all_of(results.begin(), results.end(), [](const Result& x) { return x.done; }); });
+    for (const Result& res : results)
+        CHECK_EQ(res.status, 200);
+    CHECK_EQ(client.stats().lookups, std::uint64_t(1));
+    client.closeIdle();
+    Result again;
+    client.request(r, collect(again));
+    runUntil(loop, [&] { return again.done; });
+    CHECK_EQ(again.status, 200);
+    CHECK_EQ(client.stats().lookups, std::uint64_t(1));
     server.detach();
 }
 

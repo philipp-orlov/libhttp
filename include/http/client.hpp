@@ -35,6 +35,9 @@ struct ClientOptions
     std::chrono::milliseconds idleTimeout{30000};   ///< an idle kept connection closes after this
     std::chrono::milliseconds connectTimeout{30000};
     unsigned resolverThreads = 2;
+    /// A name's address is used again for this long, and one lookup serves every connection waiting for it; 0: each
+    /// connection looks the name up.
+    std::chrono::milliseconds dnsTtl{30000};
     bool verifyPeer = true;  ///< https: check the server's certificate and name
     std::string caFile;      ///< https: a PEM bundle of trusted roots; empty for the system's
 };
@@ -110,6 +113,7 @@ public:
         std::size_t idle = 0;        ///< kept connections waiting for a request
         std::uint64_t connects = 0;  ///< connections opened, over the client's life
         std::uint64_t reused = 0;    ///< requests sent on a kept connection
+        std::uint64_t lookups = 0;   ///< names looked up, over the client's life
     };
     Stats stats() const;
 
