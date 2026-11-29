@@ -151,6 +151,10 @@ if(HTTP_WITH_SSL)
         # the consumer's linker: the imported targets name them. crypt32 is the Windows certificate store, which the
         # WebSocket client reads for the trusted roots.
         target_link_libraries(http PUBLIC OpenSSL::SSL OpenSSL::Crypto crypt32)
+    elseif(OPENSSL_USE_STATIC_LIBS)
+        # A consumer that asked for OpenSSL's static libraries (FindOpenSSL found the .a files): by their paths, since
+        # by name the linker takes the .so when there is one. libcrypto.a needs the dynamic loader's library.
+        target_link_libraries(http PUBLIC ${OPENSSL_SSL_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY} ${CMAKE_DL_LIBS})
     else()
         target_link_directories(http PUBLIC ${HTTP_OPENSSL_LIBDIR})
         target_link_libraries(http PUBLIC ssl crypto)
