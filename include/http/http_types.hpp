@@ -135,18 +135,27 @@ inline bool equalsIgnoreCase(std::string_view a, std::string_view b)
 // HTAB -- a header built from client-supplied data cannot split the response.
 inline bool isHeaderName(std::string_view name)
 {
+    // RFC 9110 token characters, a bit for each byte.
+    static constexpr struct Table
+    {
+        bool token[256] = {};
+        constexpr Table()
+        {
+            for (int c = '0'; c <= '9'; ++c)
+                token[c] = true;
+            for (int c = 'A'; c <= 'Z'; ++c)
+                token[c] = true;
+            for (int c = 'a'; c <= 'z'; ++c)
+                token[c] = true;
+            for (const char c : std::string_view("!#$%&'*+-.^_`|~"))
+                token[static_cast<unsigned char>(c)] = true;
+        }
+    } kTable;
     if (name.empty())
         return false;
-
-    for (const char c : name) {
-        const unsigned char v = static_cast<unsigned char>(c);
-        const bool token = (v >= '0' && v <= '9') || (v >= 'A' && v <= 'Z') ||
-                           (v >= 'a' && v <= 'z') ||
-                           (v < 128 && std::string_view("!#$%&'*+-.^_`|~").find(c) !=
-                                           std::string_view::npos);
-        if (!token)
+    for (const char c : name)
+        if (!kTable.token[static_cast<unsigned char>(c)])
             return false;
-    }
     return true;
 }
 
