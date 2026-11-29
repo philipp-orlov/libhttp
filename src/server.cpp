@@ -2507,24 +2507,34 @@ void Server::run(std::function<bool()> shouldStop, std::function<void()> onListe
 
 void Server::attach(IoLoop& loop)
 {
+    attach(loop, 0, 0);
+}
+
+void Server::attach(IoLoop& loop, unsigned helpers, size_t localConnections)
+{
     if (!loops_.empty())
         throw std::logic_error("a Server is run or attached once");
     attached_ = true;
+    helpers_ = helpers;
+    localConnections_ = localConnections;
     running_.store(true, std::memory_order_relaxed);
-    loops_.assign(1, &loop);
+    // Sized once: a helper's thread reads its own entries while loop 0 fills in the next helper's.
+    loops_.assign(1 + helpers, nullptr);
+    loops_[0] = &loop;
+    sweepTimers_.assign(1 + helpers, 0);
     listeners_.resize(1);
     tlsListeners_.resize(1);
-    sessionPools_.resize(1);
+    sessionPools_.resize(1 + helpers);
     sessionPools_[0] = std::make_unique<internal::SessionPool>();
     sessionPools_[0]->capacity = config_.maxConnectionsPerLoop;
     try {
         if (config_.httpEnabled) {
             listeners_[0] = std::make_unique<TcpListener>(loop, config_.host, config_.port, config_.reusePort);
-            listeners_[0]->asyncAccept([this](socket_t fd) { handleAccept(0, fd); });
+            listeners_[0]->asyncAccept([this](socket_t fd) { attachedAccept(fd, false); });
         }
         if (config_.tls) {
             tlsListeners_[0] = std::make_unique<TcpListener>(loop, config_.host, config_.tls->port, config_.reusePort);
-            tlsListeners_[0]->asyncAccept([this](socket_t fd) { handleAccept(0, fd, true); });
+            tlsListeners_[0]->asyncAccept([this](socket_t fd) { attachedAccept(fd, true); });
         }
     } catch (...) {
         running_ = false;
@@ -2536,6 +2546,44 @@ void Server::attach(IoLoop& loop)
     }
     scheduleIdleSweep(0);
     loopsReady_.store(true, std::memory_order_release);
+}
+
+void Server::attachedAccept(socket_t fd, bool tls)
+{
+    const internal::SessionPool& local = *sessionPools_[0];
+    if (helpers_ == 0 || local.all.size() - local.idle.size() < localConnections_) {
+        handleAccept(0, fd, tls);
+        return;
+    }
+    const size_t target = 1 + nextAcceptLoop_++ % helpers_;
+    if (!loops_[target]) {
+        try {
+            startHelper(target);
+        } catch (...) {
+            handleAccept(0, fd, tls);
+            return;
+        }
+    }
+    if (!loops_[target]->tryPost([this, target, fd, tls] { handleAccept(target, fd, tls); }))
+        handleAccept(0, fd, tls);
+}
+
+void Server::startHelper(size_t index)
+{
+    auto loop = std::make_unique<IoLoop>(config_.reactorTaskCapacity, config_.reactorTimerCapacity);
+    sessionPools_[index] = std::make_unique<internal::SessionPool>();
+    sessionPools_[index]->capacity = config_.maxConnectionsPerLoop;
+    loops_[index] = loop.get();
+    ownedLoops_.push_back(std::move(loop));
+    scheduleIdleSweep(index);
+    try {
+        threads_.emplace_back([this, index] { runLoop(index); });
+    } catch (...) {
+        ownedLoops_.pop_back();
+        loops_[index] = nullptr;
+        sessionPools_[index].reset();
+        throw;
+    }
 }
 
 void Server::detach()
@@ -2551,6 +2599,24 @@ void Server::detach()
         tlsListeners_[0]->close();
     for (auto& session : sessionPools_[0]->all)
         session->shutdown();
+    // The helpers close their connections on their own threads, and stop.
+    for (size_t index = 1; index < loops_.size(); ++index) {
+        if (!loops_[index])
+            continue;
+        loops_[index]->postControl([this, index] {
+            if (sweepTimers_[index])
+                loops_[index]->cancelTimer(sweepTimers_[index]);
+            for (auto& session : sessionPools_[index]->all)
+                session->shutdown();
+            loops_[index]->stop();
+        });
+    }
+    for (auto& t : threads_)
+        if (t.joinable())
+            t.join();
+    threads_.clear();
+    for (size_t index = 1; index < sessionPools_.size(); ++index)
+        sessionPools_[index].reset();
     if (pool_)
         pool_->shutdown();
 }
@@ -2577,6 +2643,8 @@ Server::Stats Server::stats() const
     result.retainedBytes = retainedBytes_.load(std::memory_order_relaxed);
     if (loopsReady_.load(std::memory_order_acquire)) {
         for (const auto& loop : loops_) {
+            if (!loop)
+                continue;  // a helper of attach() not started
             result.reactorTasksFailed += loop->failedTasks();
             result.reactorTasksRejected += loop->rejectedTasks();
             result.reactorQueueDepth += loop->pendingTasks();

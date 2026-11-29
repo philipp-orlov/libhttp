@@ -237,6 +237,12 @@ public:
     // no hop. One loop (ioThreads is taken as 1). Throws what binding the port throws. detach() closes the listeners
     // and every connection; call both on the loop's thread. A server is run() or attached, once.
     void attach(IoLoop& loop);
+    // The same, and up to `helpers` loops of their own threads, started when first needed: the caller's loop keeps up
+    // to `localConnections` connections at a time, and the connections past them go to the helpers in turn. The
+    // handlers of a helper's connections run on its thread: a handler that answers from the caller's loop posts to
+    // HttpContext::loop() to touch the context again. Register the routes before the first helper starts:
+    // the helpers read them with no lock. detach() stops the helpers and waits for them.
+    void attach(IoLoop& loop, unsigned helpers, size_t localConnections);
     void detach();
     // The port of the HTTP listener: the one the system chose when port 0 was asked. 0 before listening.
     uint16_t boundPort() const;
@@ -279,6 +285,9 @@ private:
     void handleAccept(size_t index, socket_t fd, bool tls = false);
     // With one listener for every loop (see run): hands the connection to the next loop in turn. Loop 0 only.
     void dealAccept(socket_t fd, bool tls);
+    // attach() with helpers: the caller's loop keeps the connection, or gives it to a helper loop. Loop 0 only.
+    void attachedAccept(socket_t fd, bool tls);
+    void startHelper(size_t index);
     void releaseSession(size_t index, Session& session, size_t retainedBefore,
                         size_t retainedAfter);
     void connectionClosed(size_t index, const std::string& peerIp);
@@ -329,6 +338,8 @@ private:
     std::condition_variable stopCv_;
     size_t closedListeners_ = 0;
     size_t nextAcceptLoop_ = 0;  // loop 0 only
+    unsigned helpers_ = 0;  // attach(): helper loops at most, at loops_[1..helpers_]
+    size_t localConnections_ = 0;
     std::atomic<bool> running_{false};
 };
 

@@ -58,4 +58,63 @@ TEST(attachedServerAnswersOnTheCallersLoop)
     CHECK_EQ(server.boundPort(), uint16_t(0));
 }
 
+// attach with helper loops: the caller's loop keeps its first connection, the next ones go to the helpers, whose
+// handlers hand the request to the caller's loop and answer by a post back to the request's own loop.
+TEST(attachedServerDealsConnectionsToHelperLoops)
+{
+    http::ServerConfig config;
+    config.host = "127.0.0.1";
+    config.port = 0;
+    http::Server server(config);
+    net::IoLoop loop;
+    const std::thread::id loopThread = std::this_thread::get_id();
+    std::atomic<int> onHelpers{0}, onCaller{0};
+    server.onRequest([&](http::HttpContext& c, std::function<void()> done) {
+        const bool local = &c.loop() == &loop;
+        (local ? onCaller : onHelpers)++;
+        if (local != (std::this_thread::get_id() == loopThread))
+            onCaller = -1000;  // a handler on a thread other than its loop's
+        std::string path(c.request().path);
+        loop.post([&c, done, path] {
+            // On the caller's loop: the answer is made here and given to the request's loop.
+            c.loop().post([&c, done, path] {
+                c.text("for:" + path);
+                done();
+            });
+        });
+    });
+    server.attach(loop, 2, 1);
+    const uint16_t port = server.boundPort();
+    constexpr int kConnections = 6;
+    std::string answers[kConnections];
+    std::atomic<bool> finished{false};
+    std::thread client([&] {
+        int fds[kConnections];
+        // All connected before any request, so that they are open at once.
+        for (int& fd : fds)
+            fd = testsupport::connectTo(port);
+        for (int i = 0; i < kConnections; ++i) {
+            const std::string req = "GET /c" + std::to_string(i) + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+            CHECK(::send(fds[i], req.data(), req.size(), 0) == ssize_t(req.size()));
+        }
+        for (int i = 0; i < kConnections; ++i) {
+            char buf[4096];
+            ssize_t n;
+            while ((n = ::recv(fds[i], buf, sizeof buf, 0)) > 0)
+                answers[i].append(buf, size_t(n));
+            ::close(fds[i]);
+        }
+        finished = true;
+        loop.post([] {});
+    });
+    loop.runWhile([&] { return !finished.load(); });
+    client.join();
+    for (int i = 0; i < kConnections; ++i)
+        CHECK(answers[i].find("for:/c" + std::to_string(i)) != std::string::npos);
+    CHECK_EQ(onCaller.load(), 1);
+    CHECK_EQ(onHelpers.load(), kConnections - 1);
+    server.detach();
+    CHECK_EQ(server.boundPort(), uint16_t(0));
+}
+
 int main() { return tst::runAll("attach"); }
