@@ -53,7 +53,8 @@ int main()
   and so on with ranges and defaults; `bindQuery` parses, validates and answers
   `400` with a readable message before your handler runs.
 - **WebSockets** with per-message and per-connection byte and frame caps,
-  optional **TLS** (OpenSSL, opt-in) alongside or instead of plain HTTP,
+  optional **TLS** (OpenSSL, or SChannel on Windows; opt-in) alongside or
+  instead of plain HTTP,
   **static files** with content types, ETags and `304` conditional replies,
   **cookies**, and a **CORS** switch that is one config field.
 - **Bounded everywhere.** Header and body caps, keep-alive and request
@@ -238,13 +239,20 @@ cmake -S . -B build -DHTTP_WITH_SSL=ON
 cmake --build build -j
 ```
 
+On Windows, `-DHTTP_TLS_SCHANNEL=ON` (with `HTTP_WITH_SSL=ON`) puts TLS on
+SChannel, the system's own, instead of OpenSSL, so there is no OpenSSL to
+install. The server, `http::Client` and `TlsStream` use it; the blocking
+`WebSocketClient` then has no `wss://`. SChannel uses a server's key in
+another process (LSASS), so the key goes into the user's key store while its
+context lives and is deleted after.
+
 With `HTTP_WITH_SSL=ON`, `ServerConfig::tls` works as documented (see the
 top of this README); with it left `OFF`, setting `ServerConfig::tls` throws
 `std::runtime_error` at startup instead of failing to link, so the mistake
 surfaces immediately rather than silently.
 
 Options: `HTTP_BUILD_TESTS`, `HTTP_BUILD_EXAMPLES`, `HTTP_WITH_SSL` (default
-`OFF`), `HTTP_BUILD_BENCHMARKS` (default `OFF`; builds the load-test server
+`OFF`), `HTTP_TLS_SCHANNEL` (default `OFF`, Windows only; see above), `HTTP_BUILD_BENCHMARKS` (default `OFF`; builds the load-test server
 under `benchmarks/`, see Performance below), `HTTP_LTO` (default `OFF`;
 link-time optimization for the library and the programs built here -- it
 measured within noise on the request path, which is mostly kernel time),
