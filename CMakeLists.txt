@@ -52,9 +52,7 @@ set(HTTP_SOURCES
     src/thread_pool.cpp
     src/server.cpp
 )
-if(NOT WIN32)
-    list(APPEND HTTP_SOURCES src/client.cpp)  # POSIX sockets and FdWatcher (epoll)
-endif()
+list(APPEND HTTP_SOURCES src/client.cpp)  # on libnet's TcpConnect and TcpConnection
 
 # libcore supplies libbase (base64, UTF-8, SHA-1) and libjson: a sibling checkout by default, ignored when the
 # including project already provides the targets.

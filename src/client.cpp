@@ -3,9 +3,11 @@
 
 #include "http/client.hpp"
 
+#if !defined(_WIN32)
 #include <netdb.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <cstring>
@@ -258,13 +260,13 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             auto self = weak.lock();
             if (!self) {
                 if (fd >= 0)
-                    ::close(fd);
+                    sys::closeSocket(net::socket_t(fd));
                 return;
             }
             const auto it = self->exchanges.find(id);
             if (it == self->exchanges.end()) {
                 if (fd >= 0)
-                    ::close(fd);
+                    sys::closeSocket(net::socket_t(fd));
                 return;
             }
             if (error) {
