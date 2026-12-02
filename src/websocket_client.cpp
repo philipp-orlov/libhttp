@@ -255,8 +255,17 @@ struct NoSigpipe
     ~NoSigpipe()
     {
         if (!wasPending && sigismember(&before, SIGPIPE) != 1) {
+#if defined(__APPLE__)
+            // macOS has no sigtimedwait: take the signal only when one waits.
+            sigset_t pending;
+            sigpending(&pending);
+            int taken = 0;
+            if (sigismember(&pending, SIGPIPE) == 1)
+                sigwait(&pipe, &taken);
+#else
             const timespec none{0, 0};
             sigtimedwait(&pipe, nullptr, &none);
+#endif
         }
         pthread_sigmask(SIG_SETMASK, &before, nullptr);
     }

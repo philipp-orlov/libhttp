@@ -316,7 +316,11 @@ bool StaticFileHandler::tryHandle(HttpContext& context) const
         return true;
     }
     const size_t fileSize = static_cast<size_t>(metadata.st_size);
+#if defined(__APPLE__)
+    const std::string etag = makeEtag(fileSize, metadata.st_mtimespec.tv_sec, metadata.st_mtimespec.tv_nsec);
+#else
     const std::string etag = makeEtag(fileSize, metadata.st_mtim.tv_sec, metadata.st_mtim.tv_nsec);
+#endif
     context.response().setHeader("ETag", etag);
     applyFileHeaders(context, relative, options_);
     if (etagMatches(request.headers.get("If-None-Match"), etag)) {

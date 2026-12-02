@@ -869,6 +869,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             next(c->key);
         }
         const auto onEnd = std::move(e->handlers.onEnd);
+        e->handlers.onEnd = nullptr;  // (a std::function of libc++ can keep its target after a move)
         if (onEnd)
             onEnd();
     }
@@ -975,6 +976,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                 break;
             }
         auto onError = std::move(e->handlers.onError);
+        e->handlers.onError = nullptr;  // (a std::function of libc++ can keep its target after a move)
         if (onError) {
             if (deferred)
                 loop.post([onError, code, message] { onError(code, message); });

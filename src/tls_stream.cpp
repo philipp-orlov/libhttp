@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
@@ -348,7 +349,7 @@ void TlsStream::pump()
 
             } else if (writeCallback_) {
                 if (writeOffset_ == writeLength_) {
-                    auto callback = std::move(writeCallback_);
+                    auto callback = std::exchange(writeCallback_, nullptr);
                     callback({writeLength_, true, 0});
                     continue;
                 }
@@ -373,7 +374,7 @@ void TlsStream::pump()
                 result = SSL_read(ssl_.get(), target,
                                   static_cast<int>(std::min(readCapacity_, kPlaintextBytes)));
                 if (result > 0) {
-                    auto callback = std::move(readCallback_);
+                    auto callback = std::exchange(readCallback_, nullptr);
                     {
                         PlaintextUse use(shared);
                         callback({static_cast<size_t>(result), true, 0, target});
@@ -397,8 +398,8 @@ void TlsStream::pump()
                     break;
 
             } else if (error == SSL_ERROR_ZERO_RETURN) {
-                auto read = std::move(readCallback_);
-                auto write = std::move(writeCallback_);
+                auto read = std::exchange(readCallback_, nullptr);
+                auto write = std::exchange(writeCallback_, nullptr);
                 close();
                 if (read)
                     read({0, true, 0});
@@ -422,8 +423,8 @@ void TlsStream::fail()
 {
     closed_ = true;
     finishClose();
-    auto read = std::move(readCallback_);
-    auto write = std::move(writeCallback_);
+    auto read = std::exchange(readCallback_, nullptr);
+    auto write = std::exchange(writeCallback_, nullptr);
     if (read)
         read({0, false, 0});
 

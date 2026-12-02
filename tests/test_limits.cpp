@@ -19,6 +19,11 @@
 #include <sstream>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <mach/mach_time.h>
+#endif
+
 using namespace testsupport;
 
 namespace {
@@ -158,6 +163,14 @@ void headerDeadlineTest()
 
 long cpuTicks(pid_t pid)
 {
+#if defined(__APPLE__)
+    // macOS has no /proc: the times of a child come from libproc, in the units of mach_absolute_time.
+    rusage_info_v2 usage{};
+    proc_pid_rusage(pid, RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t*>(&usage));
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    return long((usage.ri_user_time + usage.ri_system_time) * timebase.numer / timebase.denom / 10000000);
+#else
     std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
     std::string content((std::istreambuf_iterator<char>(stat)), std::istreambuf_iterator<char>());
     const size_t close = content.rfind(')');
@@ -170,6 +183,7 @@ long cpuTicks(pid_t pid)
     long system = 0;
     fields >> user >> system;
     return user + system;
+#endif
 }
 
 // A server that runs out of descriptors must shed the queued connections

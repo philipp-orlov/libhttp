@@ -121,6 +121,14 @@ uint16_t freePort()
 
 // From 127.0.0.100 when `source` is set: a peer address ("host:port") longer
 // than a string keeps inline, as for any client on a LAN.
+// macOS has only 127.0.0.1 on the loopback interface (more addresses need root).
+#if defined(__APPLE__)
+const char* const kSource = "127.0.0.1";
+const char* const kSourcePrefix = "127.0.0.1:";
+#else
+const char* const kSource = "127.0.0.100";
+const char* const kSourcePrefix = "127.0.0.100:";
+#endif
 int connectTo(uint16_t port, const char* source)
 {
     for (int attempt = 0; attempt < 2000; ++attempt) {
@@ -274,7 +282,7 @@ void runBudget()
         context.parseQuery({&fps, &quality, &detect});
         if (context.routeParam("camera") != "7" || fps.value() != 30 || quality.value() != 0.5f ||
             detect.value() != "plate,vehicle,face,person" ||
-            context.remoteAddress().rfind("127.0.0.100:", 0) != 0)
+            context.remoteAddress().rfind(kSourcePrefix, 0) != 0)
             context.status(400);
 
         context.text("ok");
@@ -365,7 +373,7 @@ void runBudget()
 
     t_client = true;
     std::string body;
-    const int client = connectTo(config.port, "127.0.0.100");
+    const int client = connectTo(config.port, kSource);
     measure("keep-alive GET", [&] {
         sendAll(client, "GET /ping HTTP/1.1\r\nHost: x\r\nUser-Agent: test\r\nAccept: */*\r\n\r\n");
         expectStatus(client, body);
@@ -398,7 +406,7 @@ void runBudget()
     });
     ::close(client);
 
-    const int ws = connectTo(config.port, "127.0.0.100");
+    const int ws = connectTo(config.port, kSource);
     sendAll(ws,
             "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
             "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
@@ -426,7 +434,7 @@ void runBudget()
     });
     ::close(ws);
 
-    const int blob = connectTo(config.port, "127.0.0.100");
+    const int blob = connectTo(config.port, kSource);
     sendAll(blob,
             "GET /wsblob HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
             "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
@@ -444,7 +452,7 @@ void runBudget()
     });
     ::close(blob);
 
-    const int viewer = connectTo(config.port, "127.0.0.100");
+    const int viewer = connectTo(config.port, kSource);
     sendAll(viewer, "GET /mjpeg HTTP/1.1\r\nHost: x\r\n\r\n");
     std::string head;
     while (head.find("\r\n\r\n") == std::string::npos) {
