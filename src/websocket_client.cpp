@@ -18,7 +18,7 @@
 #include "http/platform.hpp"
 #include "http/websocket.hpp"
 
-#if defined(HTTP_WITH_SSL)
+#if defined(HTTP_WITH_SSL) && !defined(HTTP_TLS_SCHANNEL)  // on SChannel: no wss:// in this client
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>

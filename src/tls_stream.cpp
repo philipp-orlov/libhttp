@@ -3,7 +3,9 @@
 
 #include "http/internal/tls_stream.hpp"
 
-#ifdef HTTP_WITH_SSL
+#if defined(HTTP_TLS_SCHANNEL)
+// TLS on SChannel: src/tls_schannel.cpp.
+#elif defined(HTTP_WITH_SSL)
 
 #if defined(_WIN32)
 #include <ws2tcpip.h>

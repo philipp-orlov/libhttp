@@ -33,6 +33,9 @@ option(HTTP_LTO "Build with link-time optimization when the toolchain supports i
 # and configuring ServerConfig::tls throws at runtime instead of failing to
 # link.
 option(HTTP_WITH_SSL "Build with OpenSSL/TLS support" OFF)
+# Windows only, with HTTP_WITH_SSL: TLS on SChannel and CNG, the system's own, instead of OpenSSL. TlsStream and
+# http::Client then need no OpenSSL; the blocking WebSocketClient has no wss:// in this build.
+option(HTTP_TLS_SCHANNEL "Windows: TLS on SChannel instead of OpenSSL" OFF)
 # Linux only: drive sockets through io_uring (liburing, kernel 6.x) instead
 # of epoll. Same IoLoop API and behaviour; all of a round's reads and writes
 # go to the kernel in one syscall (see src/platform/linux/io_loop_uring.cpp).
@@ -45,6 +48,7 @@ set(HTTP_SOURCES
     src/http_context.cpp
     src/parameters.cpp
     src/tls_stream.cpp
+    src/tls_schannel.cpp
     src/route_pattern.cpp
     src/static_files.cpp
     src/websocket.cpp
@@ -132,7 +136,10 @@ if(HTTP_SANITIZE MATCHES "thread")
     set(HTTP_COUNTS_ALLOCATIONS OFF)
 endif()
 
-if(HTTP_WITH_SSL)
+if(HTTP_WITH_SSL AND WIN32 AND HTTP_TLS_SCHANNEL)
+    target_link_libraries(http PUBLIC bcrypt secur32 crypt32 ncrypt)
+    target_compile_definitions(http PUBLIC HTTP_WITH_SSL=1 HTTP_TLS_SCHANNEL=1)
+elseif(HTTP_WITH_SSL)
     # OpenSSL provides TLS.
     #
     # Linked by plain name plus an explicit -L rather than through the

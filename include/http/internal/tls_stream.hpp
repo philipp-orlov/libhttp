@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#ifdef HTTP_WITH_SSL
+#if defined(HTTP_WITH_SSL) && !defined(HTTP_TLS_SCHANNEL)
 #include <openssl/ssl.h>
 #endif
 
@@ -15,7 +15,12 @@
 
 namespace http::internal {
 
-#ifdef HTTP_WITH_SSL
+#if defined(HTTP_TLS_SCHANNEL)
+// TLS on SChannel, Windows' own (src/tls_schannel.cpp): the credentials, and how the peer's certificate is checked.
+struct SchannelContext;
+class SchannelSession;
+using TlsContext = std::shared_ptr<SchannelContext>;
+#elif defined(HTTP_WITH_SSL)
 using TlsContext = std::shared_ptr<SSL_CTX>;
 #else
 // Built with HTTP_WITH_SSL=OFF: always null: TlsStream below is a plain
@@ -59,7 +64,11 @@ private:
 
     std::shared_ptr<TcpConnection> connection_;
 #ifdef HTTP_WITH_SSL
+#ifdef HTTP_TLS_SCHANNEL
+    std::unique_ptr<SchannelSession> ssl_;
+#else
     std::unique_ptr<SSL, decltype(&SSL_free)> ssl_{nullptr, SSL_free};
+#endif
     // Ciphertext arrives in the loop's own receive buffer and goes straight into
     // the SSL's input BIO, so an idle connection holds no buffer of its own.
     // Plaintext for a read issued without a buffer (see TcpConnection::asyncRead)
