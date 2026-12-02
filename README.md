@@ -1,7 +1,7 @@
 # libhttp
 
 A small, embeddable HTTP/1.1 and WebSocket server for C++17. A reactor per
-thread -- `epoll` on Linux, IOCP on Windows -- behind a fluent router, with TLS,
+thread -- `epoll` on Linux, IOCP on Windows, kqueue on macOS -- behind a fluent router, with TLS,
 static files, typed query parameters and a worker pool for the work that must
 not run on an I/O thread.
 
@@ -73,7 +73,7 @@ int main()
   core it serves within a few percent of uWebSockets, and it scales to over
   ten million small requests per second on one 24-core socket -- see
   Performance below.
-- **Static by default.** C++17, Linux and Windows, no third-party dependency
+- **Static by default.** C++17, Linux, Windows and macOS, no third-party dependency
   in the default build (OpenSSL is opt-in, for TLS only -- see Building
   below; the WebSocket handshake digest is a self-contained SHA-1 and never
   needed it), and a bundled JSON value/parser/serializer (`json::Json`,
