@@ -217,6 +217,9 @@ http::BufferPool::shared().configure(pool);
 
 ## Building
 
+libcore is a git submodule in `deps/`. Run `git submodule update --init` after the clone. To build against another
+checkout of libcore, set `HTTP_LIBCORE_DIR`.
+
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j

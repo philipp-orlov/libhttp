@@ -58,10 +58,13 @@ set(HTTP_SOURCES
 )
 list(APPEND HTTP_SOURCES src/client.cpp)  # on libnet's TcpConnect and TcpConnection
 
-# libcore supplies libbase (base64, UTF-8, SHA-1) and libjson: a sibling checkout by default, ignored when the
+# libcore supplies libbase (base64, UTF-8, SHA-1) and libjson: the git submodule in deps/ by default, ignored when the
 # including project already provides the targets.
-set(HTTP_LIBCORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libcore" CACHE PATH "Path to a libcore checkout")
+set(HTTP_LIBCORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libcore" CACHE PATH "Source directory of libcore")
 if(NOT TARGET core::json)
+    if(NOT EXISTS "${HTTP_LIBCORE_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "${HTTP_LIBCORE_DIR} is empty. Run: git submodule update --init")
+    endif()
     set(CORE_BUILD_TESTS OFF CACHE BOOL "")
     set(CORE_NET_IO_URING ${HTTP_WITH_IO_URING} CACHE BOOL "" FORCE)
     add_subdirectory("${HTTP_LIBCORE_DIR}" libcore)
