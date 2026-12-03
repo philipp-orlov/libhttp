@@ -9,6 +9,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <openssl/pem.h>
+#if defined(_WIN32)
+#include <openssl/applink.c>  // OpenSSL's DLL writes to the test's FILE* through this
+#endif
 #include <cerrno>
 #include <cstdio>
 #include <future>
@@ -101,7 +104,7 @@ ssize_t recvRetrying(int socket, void* buffer, size_t size)
 {
     ssize_t count;
     do {
-        count = ::recv(socket, buffer, size, 0);
+        count = ::recv(socket, static_cast<char*>(buffer), size, 0);
     } while (count < 0 && errno == EINTR);
     return count;
 }

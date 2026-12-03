@@ -98,7 +98,7 @@ block returns to its pool once written.
 and `receive(deadline, pingEvery)`, which answers the server's pings, reassembles fragments, pings on silence and returns
 an 8-aligned view of the next message. A warm connection allocates nothing per message. `wss://` works in a
 build with `HTTP_WITH_SSL`: the certificate chain and the host name (or IP) are verified against `caFile` or the system's
-roots (`insecureSkipVerify` is for tests); without it `connect` throws `WebSocketError::Kind::Tls`. The client is POSIX-only for now.
+roots (`insecureSkipVerify` is for tests); without it `connect` throws `WebSocketError::Kind::Tls`. The Windows SChannel build (`HTTP_TLS_SCHANNEL`) has no `wss://`.
 
 ## JSON
 
@@ -278,6 +278,12 @@ offloads to the worker pool -- the shape any CPU-bound endpoint takes. Pass
 `-DHTTP_WITH_SSL=ON` (see Building above).
 
 ## Tests
+
+On Windows, `ctest` passes without TLS, with OpenSSL and with SChannel (2026-12-02). The SChannel build has only the TLS duplex
+test, because the other TLS tests use OpenSSL themselves. The socket tests take their
+POSIX headers from `tests/windows`. Some checks do not run there: file modes, running out of descriptors, and symbolic
+links without Developer Mode. On Windows, a client that sends before an over-capacity rejection can get a reset instead
+of the 503.
 
 `ctest` covers the request parser, the router's parameters, the memory pool, the
 thread pool, the task and timer queues, the WebSocket framing, the TLS stream,

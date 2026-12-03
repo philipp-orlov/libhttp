@@ -3,6 +3,9 @@
 
 #include "http/static_files.hpp"
 
+#if defined(_WIN32)
+#include <process.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -36,12 +39,18 @@ Result run(const http::StaticFileHandler& handler, const char* path,
 
 int main()
 {
+#if defined(_WIN32)
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / ("http-static-" + std::to_string(::_getpid()));
+    std::filesystem::create_directory(root);
+#else
     char name[] = "/tmp/http-static-XXXXXX";
     char* directory = ::mkdtemp(name);
     if (!directory)
         return 1;
 
     const std::filesystem::path root(directory);
+#endif
     std::filesystem::create_directory(root / "public");
     std::filesystem::create_directory(root / "public-other");
     std::filesystem::create_directory(root / "public" / ".git");
@@ -54,7 +63,13 @@ int main()
     std::ofstream(root / "public" / "big.bin") << std::string(2000, 'b');
     std::ofstream(root / "public" / "logo.svg") << "<svg/>";
     std::ofstream(root / "public-other" / "secret") << "secret";
-    std::filesystem::create_symlink(root / "public-other" / "secret", root / "public" / "leak");
+    // (Windows makes a symbolic link only in Developer Mode or for an administrator.)
+    std::error_code noLink;
+    std::filesystem::create_symlink(root / "public-other" / "secret", root / "public" / "leak", noLink);
+#if !defined(_WIN32)
+    if (noLink)
+        return 1;
+#endif
     const std::string publicDirectory = (root / "public").string();
     struct Cleanup
     {
@@ -73,7 +88,7 @@ int main()
     };
     if (!(check(http::HttpMethod::Get, "/", 200, "public") &&
           check(http::HttpMethod::Head, "/", 200, "") &&
-          check(http::HttpMethod::Get, "/leak", 403, "Forbidden")))
+          (noLink || check(http::HttpMethod::Get, "/leak", 403, "Forbidden"))))
         return 2;
 
     // Dotfiles and dot directories are not served by default.

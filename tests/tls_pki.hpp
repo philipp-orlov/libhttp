@@ -9,6 +9,9 @@
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <openssl/applink.c>  // OpenSSL's DLL writes to the test's FILE* through this
+#endif
 
 #include <cstdio>
 #include <cstdlib>

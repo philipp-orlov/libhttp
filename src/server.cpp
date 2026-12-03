@@ -2247,14 +2247,19 @@ namespace {
 // always has room for. TLS connections are just dropped (no handshake done).
 void rejectBusy(socket_t fd, bool tls)
 {
-#ifdef MSG_NOSIGNAL
+#if defined(_WIN32) || defined(MSG_NOSIGNAL)
     if (tls)
         return;
 
     static const char reply[] =
         "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\n"
         "Content-Length: 0\r\n\r\n";
+#if defined(_WIN32)
+    // Winsock has neither flag, nor SIGPIPE; the empty buffer takes the reply at once.
+    (void)::send(fd, reply, static_cast<int>(sizeof(reply) - 1), 0);
+#else
     (void)::send(fd, reply, sizeof(reply) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+#endif
 #else
     (void)fd;
     (void)tls;

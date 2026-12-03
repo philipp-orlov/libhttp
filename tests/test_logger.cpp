@@ -40,20 +40,29 @@ void expect(bool condition, int code, const char* what)
 
 int main()
 {
+#if defined(_WIN32)
+    const std::string directory =
+        (std::filesystem::temp_directory_path() / ("http-log-" + std::to_string(::getpid()))).generic_string();
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directory(directory);
+#else
     umask(0);
     char directoryTemplate[] = "/tmp/http-log-XXXXXX";
     const std::string directory = mkdtemp(directoryTemplate);
+#endif
     const std::string path = directory + "/server.log";
     http::Logger& logger = http::Logger::instance();
     logger.enableConsole(false);
     logger.setLevel(http::LogLevel::Info);
     logger.setLogFile(path);
 
+#if !defined(_WIN32)  // Windows has no Unix modes
     // The file is created without world access.
     struct stat status
     {};
     expect(stat(path.c_str(), &status) == 0 && (status.st_mode & 0777) == 0640, 1,
            "log file mode 0640");
+#endif
 
     // A client-controlled string cannot end the line and start another.
     HTTP_LOG_INFO("path=%s", "/a\r\n2026-01-01 00:00:00.000 [ERROR] forged\x01");
@@ -137,6 +146,7 @@ int main()
         std::puts("logger: writer kept up with the flood, dropped-record report not exercised");
     }
 
+#if !defined(_WIN32)  // (a symlink takes a privilege on Windows)
     // A symlink planted at the path is not followed.
     const std::string target = directory + "/target";
     std::ofstream(target) << "untouched\n";
@@ -146,6 +156,7 @@ int main()
     HTTP_LOG_INFO("must not reach the target");
     logger.flush();
     expect(slurp(target) == "untouched\n", 12, "symlink not followed");
+#endif
 
     logger.setLogFile("");
     std::filesystem::remove_all(directory);

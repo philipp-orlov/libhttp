@@ -39,7 +39,9 @@ bool ipv6Available()
 
 std::string getOver(int family, uint16_t port)
 {
-    for (int attempt = 0; attempt < 2000; ++attempt) {
+    // (Bounded by time too: Windows takes seconds to report a refused connection.)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (int attempt = 0; attempt < 2000 && std::chrono::steady_clock::now() < deadline; ++attempt) {
         const int socket = ::socket(family, SOCK_STREAM, 0);
         int result = -1;
         if (family == AF_INET6) {

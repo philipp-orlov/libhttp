@@ -204,8 +204,12 @@ void expectStatus(int socket, std::string& body, int expected = 200)
         fail("unexpected status");
 }
 
+// MSVC's std::function does not fit the worker pool's inline task slot, so http::ThreadPool boxes each task: one
+// allocation (see src/thread_pool.cpp). libstdc++ and libc++: none.
+constexpr double kPerWorkerTask = sizeof(std::function<void()>) > 48 ? 1 : 0;
+
 template <class Operation>
-void measure(const char* label, Operation operation)
+void measure(const char* label, Operation operation, double expected = 0)
 {
     for (int index = 0; index < kWarmup; ++index)
         operation();
@@ -218,7 +222,7 @@ void measure(const char* label, Operation operation)
     const double perOperation = double(g_serverAllocations.load() - allocations) / kMeasured;
     const double bytesPerOperation = double(g_serverBytes.load() - bytes) / kMeasured;
     std::printf("%-46s %6.2f new/op %9.1f bytes/op\n", label, perOperation, bytesPerOperation);
-    if (perOperation != 0)
+    if (perOperation != expected)
         g_failed = true;
 }
 
@@ -393,7 +397,7 @@ void runBudget()
         expectStatus(client, body);
         if (body.find("ABC1234") == std::string::npos)
             fail("worker answer");
-    });
+    }, kPerWorkerTask);
     measure("GET, Json answer with 1000 doubles", [&] {
         sendAll(client, "GET /doubles HTTP/1.1\r\nHost: x\r\n\r\n");
         expectStatus(client, body);
@@ -403,7 +407,7 @@ void runBudget()
         expectStatus(client, body);
         if (body.size() != kPooledBytes || body.front() != 'J' || body.back() != 'J')
             fail("pooled body");
-    });
+    }, kPerWorkerTask);
     ::close(client);
 
     const int ws = connectTo(config.port, kSource);

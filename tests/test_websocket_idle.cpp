@@ -11,7 +11,7 @@
 #include "http/server.hpp"
 #include "http/websocket_client.hpp"
 #include "test_support.hpp"
-#ifdef HTTP_WITH_SSL
+#if defined(HTTP_WITH_SSL) && !defined(HTTP_TLS_SCHANNEL)  // tls_pki.hpp is OpenSSL
 #include "tls_pki.hpp"
 #endif
 
@@ -203,7 +203,7 @@ void pooledFrameQueueGrowsInOrder()
     client.close();
 }
 
-#ifdef HTTP_WITH_SSL
+#if defined(HTTP_WITH_SSL) && !defined(HTTP_TLS_SCHANNEL)  // tls_pki.hpp is OpenSSL
 // One loop. A message from `a` is forwarded to `b` from inside a's handler, while b's client floods it with small
 // messages to echo. The forward pumps b's TLS stream inside a's callback, while a's message is still a view into a buffer
 // the loop shares: the loop's receive buffer when `a` is plain, the per-thread plaintext buffer when it is TLS. b's
@@ -314,7 +314,7 @@ int main()
     std::puts("ok idle_sweep_keeps_connections_working");
     pooledFrameQueueGrowsInOrder();
     std::puts("ok pooled_frame_queue_grows_in_order");
-#ifdef HTTP_WITH_SSL
+#if defined(HTTP_WITH_SSL) && !defined(HTTP_TLS_SCHANNEL)  // tls_pki.hpp is OpenSSL
     // A race: rounds enough that a missing guard shows nearly every run.
     for (int round = 0; round < 6; ++round)
         tlsSendFromAnotherConnectionsHandlerKeepsBytes(false);

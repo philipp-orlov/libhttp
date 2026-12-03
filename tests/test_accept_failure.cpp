@@ -10,7 +10,9 @@
 #include "http/server.hpp"
 #include "test_support.hpp"
 
+#if !defined(_WIN32)
 #include <sys/syscall.h>
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -52,6 +54,7 @@ void operator delete(void* pointer, size_t) noexcept
     std::free(pointer);
 }
 
+#if !defined(_WIN32)  // closesocket cannot be replaced: on Windows the test does not count double closes
 // Every close() of the program comes here; one that finds no such descriptor
 // on a server thread is the double close.
 extern "C" int close(int fd)
@@ -62,6 +65,7 @@ extern "C" int close(int fd)
 
     return static_cast<int>(result);
 }
+#endif
 
 int main()
 {
