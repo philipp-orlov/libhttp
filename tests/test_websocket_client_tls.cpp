@@ -47,6 +47,10 @@ struct TlsEcho
         config.port = freePort();
         config.ioThreads = 1;
         config.workerThreads = 1;
+        // What the flood below can have queued for a client that reads slower than it sends; the default limits would
+        // rightly cut it off.
+        config.maxWebSocketQueuedFrames = 1024;
+        config.maxWebSocketQueuedBytes = 16 * 1024 * 1024;
         config.tls = http::TlsConfig{freePort(), pki.certificate, pki.key};
         while (config.tls->port == config.port)
             config.tls->port = freePort();

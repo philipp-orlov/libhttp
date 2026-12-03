@@ -180,7 +180,8 @@ the answers that matter most can avoid the copy:
 - **WebSocket back-pressure.** `ServerConfig::dropOldestWebSocketFrames`
   drops the oldest waiting Text/Binary frames of a slow client instead of
   closing the connection at `maxWebSocketQueuedFrames`/`maxWebSocketQueuedBytes`
-  (off by default). `ServerConfig::validateOutgoingWebSocketText = false`
+  (off by default). The limits apply to `wss` as to `ws`, because a TLS connection reads while it writes.
+  `ServerConfig::validateOutgoingWebSocketText = false`
   skips the UTF-8 scan of text the server produced itself (on by default).
 - **Thread-safe hand-off.** `WebSocketConnection::post()` and
   `StreamingConnection::post()` may be called from any thread, also while the

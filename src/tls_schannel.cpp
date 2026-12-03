@@ -733,7 +733,7 @@ void TlsStream::asyncWrite(const unsigned char* data, size_t length, IoCallback 
     writeLength_ = length;
     writeOffset_ = 0;
     writeCallback_ = std::move(callback);
-    pump();
+    pump(false);  // a send must not run the reader's callback inside the sender
 }
 
 size_t TlsStream::tryWrite(const unsigned char* head, size_t headLength, const unsigned char* body, size_t bodyLength)
@@ -793,7 +793,7 @@ void TlsStream::receive()
     });
 }
 
-void TlsStream::pump()
+void TlsStream::pump(bool reads)
 {
     if (pumping_ || closed_)
         return;
@@ -801,6 +801,28 @@ void TlsStream::pump()
     auto self = shared_from_this();
     pumping_ = true;
     try {
+        // What a session call that did nothing asks for. True when there is more to do at once.
+        const auto settle = [this](SchannelSession::Result result) {
+            if (result == SchannelSession::WantRead) {
+                flush();
+                if (closed_)
+                    return false;
+                receive();
+                return !receiving_;
+            }
+            if (result == SchannelSession::Closed) {
+                auto read = std::move(readCallback_);
+                auto write = std::move(writeCallback_);
+                close();
+                if (read)
+                    read({0, true, 0});
+                if (write)
+                    write({0, false, 0});
+            } else {
+                fail();
+            }
+            return false;
+        };
         size_t iterations = 0;
         while (!closed_) {
             if (++iterations > 64) {
@@ -808,26 +830,34 @@ void TlsStream::pump()
                     fail();
                 break;
             }
-            if (!flush())
+            // The two directions are independent: a socket write in progress holds back encryption, not reading. Both
+            // ends can be sending at once, and ends that stop reading then wait for each other for ever.
+            const bool writable = flush();
+            if (closed_)
                 break;
 
-            SchannelSession::Result result = SchannelSession::Error;
             if (!ssl_->handshakeDone()) {
-                result = ssl_->handshake();
-                if (result == SchannelSession::Ok)
-                    continue;
-            } else if (writeCallback_) {
+                if (!writable)
+                    break;
+                const SchannelSession::Result result = ssl_->handshake();
+                if (result != SchannelSession::Ok && !settle(result))
+                    break;
+                continue;
+            }
+            bool more = false;
+            if (writeCallback_ && writable) {
                 if (writeOffset_ == writeLength_) {
                     auto callback = std::move(writeCallback_);
                     callback({writeLength_, true, 0});
-                    continue;
-                }
-                const size_t taken = ssl_->write(writeBuffer_ + writeOffset_, writeLength_ - writeOffset_);
-                if (taken) {
+                    more = true;
+                } else if (const size_t taken = ssl_->write(writeBuffer_ + writeOffset_, writeLength_ - writeOffset_)) {
                     writeOffset_ += taken;
-                    continue;
+                    more = true;
+                } else {
+                    fail();
                 }
-            } else if (readCallback_) {
+            }
+            if (reads && readCallback_ && !closed_) {
                 unsigned char* target = readBuffer_;
                 const bool shared = readShared_ && !t_plaintext.busy;
                 if (shared) {
@@ -839,36 +869,26 @@ void TlsStream::pump()
                     target = fallback_.get();
                 }
                 size_t got = 0;
-                result = ssl_->read(target, std::min(readCapacity_, kPlaintextBytes), got);
+                const SchannelSession::Result result = ssl_->read(target, std::min(readCapacity_, kPlaintextBytes), got);
                 if (result == SchannelSession::Ok) {
                     auto callback = std::move(readCallback_);
                     {
                         PlaintextUse use(shared);
                         callback({got, true, 0, target});
                     }
-                    continue;
+                    more = true;
+                } else if (!writeCallback_ || result != SchannelSession::Closed) {
+                    // (A peer that closed its side can still be taking what is being written: the end comes after.)
+                    more = settle(result) || more;
                 }
-            } else {
+            }
+            if (!more)
                 break;
-            }
-            if (result == SchannelSession::WantRead) {
-                if (!flush())
-                    break;
-                receive();
-                if (receiving_)
-                    break;
-            } else if (result == SchannelSession::Closed) {
-                auto read = std::move(readCallback_);
-                auto write = std::move(writeCallback_);
-                close();
-                if (read)
-                    read({0, true, 0});
-                if (write)
-                    write({0, false, 0});
-            } else {
-                fail();
-            }
         }
+        // A read that this call must not deliver, and that nothing else is going to drive.
+        if (!reads && !closed_ && readCallback_ && !receiving_ &&
+            !connection_->loop().tryPost([self] { self->pump(); }))
+            fail();
     } catch (...) {
         fail();
         pumping_ = false;

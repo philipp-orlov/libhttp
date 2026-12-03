@@ -55,7 +55,8 @@ public:
 
 private:
 #ifdef HTTP_WITH_SSL
-    void pump();
+    /// Moves what can move in both directions. Without `reads`, no read callback runs inside this call.
+    void pump(bool reads = true);
     bool flush();
     void receive();
     void fail();

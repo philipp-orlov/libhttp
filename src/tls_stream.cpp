@@ -249,7 +249,7 @@ void TlsStream::asyncWrite(const unsigned char* data, size_t length, IoCallback 
     writeLength_ = length;
     writeOffset_ = 0;
     writeCallback_ = std::move(callback);
-    pump();
+    pump(false);  // a send must not run the reader's callback inside the sender
 }
 
 size_t TlsStream::tryWrite(const unsigned char* head, size_t headLength, const unsigned char* body,
@@ -321,7 +321,7 @@ void TlsStream::receive()
     });
 }
 
-void TlsStream::pump()
+void TlsStream::pump(bool reads)
 {
     if (pumping_ || closed_)
         return;
@@ -329,75 +329,21 @@ void TlsStream::pump()
     auto self = shared_from_this();
     pumping_ = true;
     try {
-        size_t iterations = 0;
-        while (!closed_) {
-            if (++iterations > 64) {
-                if (!connection_->loop().tryPost([self] { self->pump(); }))
-                    fail();
-
-                break;
-            }
-            if (!flush())
-                break;
-
-            ERR_clear_error();
-            int result = 0;
-            if (!SSL_is_init_finished(ssl_.get())) {
-                result = SSL_do_handshake(ssl_.get());
-                if (result == 1)
-                    continue;
-
-            } else if (writeCallback_) {
-                if (writeOffset_ == writeLength_) {
-                    auto callback = std::exchange(writeCallback_, nullptr);
-                    callback({writeLength_, true, 0});
-                    continue;
-                }
-                result = SSL_write(
-                    ssl_.get(), writeBuffer_ + writeOffset_,
-                    static_cast<int>(std::min(writeLength_ - writeOffset_, size_t{16384})));
-                if (result > 0) {
-                    writeOffset_ += static_cast<size_t>(result);
-                    continue;
-                }
-            } else if (readCallback_) {
-                unsigned char* target = readBuffer_;
-                const bool shared = readShared_ && !t_plaintext.busy;
-                if (shared) {
-                    target = t_plaintext.bytes;
-                    fallback_.reset();  // a nested read's, no longer needed
-                } else if (readShared_) {
-                    if (!fallback_)
-                        fallback_.reset(new unsigned char[kPlaintextBytes]);
-                    target = fallback_.get();
-                }
-                result = SSL_read(ssl_.get(), target,
-                                  static_cast<int>(std::min(readCapacity_, kPlaintextBytes)));
-                if (result > 0) {
-                    auto callback = std::exchange(readCallback_, nullptr);
-                    {
-                        PlaintextUse use(shared);
-                        callback({static_cast<size_t>(result), true, 0, target});
-                    }
-                    continue;
-                }
-            } else {
-                break;
-            }
+        // What an SSL call that did nothing asks for. True when there is more to do at once.
+        const auto settle = [this](int result) {
             const int error = SSL_get_error(ssl_.get(), result);
             if (error == SSL_ERROR_WANT_READ) {
-                if (!flush())
-                    break;
+                flush();
+                if (closed_)
+                    return false;
 
                 receive();
-                if (receiving_)
-                    break;
+                return !receiving_;
+            }
+            if (error == SSL_ERROR_WANT_WRITE)
+                return flush();
 
-            } else if (error == SSL_ERROR_WANT_WRITE) {
-                if (!flush())
-                    break;
-
-            } else if (error == SSL_ERROR_ZERO_RETURN) {
+            if (error == SSL_ERROR_ZERO_RETURN) {
                 auto read = std::exchange(readCallback_, nullptr);
                 auto write = std::exchange(writeCallback_, nullptr);
                 close();
@@ -410,7 +356,85 @@ void TlsStream::pump()
             } else {
                 fail();
             }
+            return false;
+        };
+        size_t iterations = 0;
+        while (!closed_) {
+            if (++iterations > 64) {
+                if (!connection_->loop().tryPost([self] { self->pump(); }))
+                    fail();
+
+                break;
+            }
+            // The two directions are independent: a socket write in progress holds back SSL_write, not SSL_read. Both
+            // ends can be sending at once, and ends that stop reading then wait for each other for ever.
+            const bool writable = flush();
+            if (closed_)
+                break;
+
+            ERR_clear_error();
+            if (!SSL_is_init_finished(ssl_.get())) {
+                if (!writable)
+                    break;
+
+                const int result = SSL_do_handshake(ssl_.get());
+                if (result != 1 && !settle(result))
+                    break;
+
+                continue;
+            }
+            bool more = false;
+            if (writeCallback_ && writable) {
+                if (writeOffset_ == writeLength_) {
+                    auto callback = std::exchange(writeCallback_, nullptr);
+                    callback({writeLength_, true, 0});
+                    more = true;
+                } else {
+                    const int result = SSL_write(
+                        ssl_.get(), writeBuffer_ + writeOffset_,
+                        static_cast<int>(std::min(writeLength_ - writeOffset_, size_t{16384})));
+                    if (result > 0) {
+                        writeOffset_ += static_cast<size_t>(result);
+                        more = true;
+                    } else {
+                        more = settle(result);
+                    }
+                }
+            }
+            if (reads && readCallback_ && !closed_) {
+                unsigned char* target = readBuffer_;
+                const bool shared = readShared_ && !t_plaintext.busy;
+                if (shared) {
+                    target = t_plaintext.bytes;
+                    fallback_.reset();  // a nested read's, no longer needed
+                } else if (readShared_) {
+                    if (!fallback_)
+                        fallback_.reset(new unsigned char[kPlaintextBytes]);
+                    target = fallback_.get();
+                }
+                ERR_clear_error();
+                const int result = SSL_read(ssl_.get(), target,
+                                            static_cast<int>(std::min(readCapacity_, kPlaintextBytes)));
+                if (result > 0) {
+                    auto callback = std::exchange(readCallback_, nullptr);
+                    {
+                        PlaintextUse use(shared);
+                        callback({static_cast<size_t>(result), true, 0, target});
+                    }
+                    more = true;
+                } else if (!writeCallback_ || SSL_get_error(ssl_.get(), result) != SSL_ERROR_ZERO_RETURN) {
+                    // (A peer that closed its side can still be taking what is being written: the end comes after.)
+                    more = settle(result) || more;
+                }
+            }
+            if (!more)
+                break;
         }
+        // A read that this call must not deliver, and that nothing else is going to drive.
+        if (!reads && !closed_ && readCallback_ && !receiving_ &&
+            !connection_->loop().tryPost([self] { self->pump(); }))
+            fail();
+
     } catch (...) {
         fail();
         pumping_ = false;
