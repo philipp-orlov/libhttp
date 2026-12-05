@@ -67,6 +67,10 @@ if(NOT TARGET core::json)
     endif()
     set(CORE_BUILD_TESTS OFF CACHE BOOL "")
     set(CORE_NET_IO_URING ${HTTP_WITH_IO_URING} CACHE BOOL "" FORCE)
+    # ThreadSanitizer must see the atomics in libcore's queues, so libcore is built with it too.
+    if(HTTP_SANITIZE MATCHES "thread")
+        add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+    endif()
     add_subdirectory("${HTTP_LIBCORE_DIR}" libcore)
 endif()
 

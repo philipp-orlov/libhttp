@@ -2598,10 +2598,9 @@ void Server::detach()
     running_ = false;
     if (!sweepTimers_.empty() && sweepTimers_[0])
         loops_[0]->cancelTimer(sweepTimers_[0]);
-    if (listeners_[0])
-        listeners_[0]->close();
-    if (tlsListeners_[0])
-        tlsListeners_[0]->close();
+    // Destroyed, not only closed: the caller's loop may be gone before this Server is.
+    listeners_[0].reset();
+    tlsListeners_[0].reset();
     for (auto& session : sessionPools_[0]->all)
         session->shutdown();
     // The helpers close their connections on their own threads, and stop.

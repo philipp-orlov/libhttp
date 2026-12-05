@@ -162,10 +162,10 @@ void acceptHook()
             decision.userData = std::make_shared<std::string>("user:" + std::string(request.routeParams.empty() ? "" : request.routeParams[0].second));
         return decision;
     };
-    std::string seen;
+    std::promise<std::string> seen;
     f.server->onWebSocket("/db/{tenant}", [&](std::shared_ptr<http::WebSocketConnection> c) {
         auto data = std::static_pointer_cast<std::string>(c->userData());
-        seen = data ? *data : "(null)";
+        seen.set_value(data ? *data : "(null)");
         f.sockets.push_back(c);
     }, options);
     f.start();
@@ -178,9 +178,10 @@ void acceptHook()
     ::close(b);
     int c = connectTo(f.config.port);
     expect(handshake(c, "/db/acme", "Authorization: Bearer good\r\n").rfind("HTTP/1.1 101", 0) == 0, "good credentials upgrade");
-    // The handler ran after the 101; give it a moment through a round trip.
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    expect(seen == "user:acme", "userData reaches the handler");
+    // The handler runs on the server's thread after the 101.
+    auto seenValue = seen.get_future();
+    expect(seenValue.wait_for(std::chrono::seconds(5)) == std::future_status::ready && seenValue.get() == "user:acme",
+           "userData reaches the handler");
     ::close(c);
 }
 
