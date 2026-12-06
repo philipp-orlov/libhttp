@@ -739,6 +739,11 @@ void WebSocketClient::connect(std::string_view urlText, const WebSocketClientOpt
             lastError = socketErrorText(sys::lastSocketError());
             continue;
         }
+#if defined(__APPLE__)
+        // macOS raises SIGPIPE for the whole process, so NoSigpipe's thread mask does not hold it back: the socket refuses it.
+        const int on = 1;
+        ::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
         sys::setNonBlocking(s);
         int rc = ::connect(s, a->ai_addr, static_cast<socklen_t>(a->ai_addrlen));
         if (rc < 0 && connectPending(sys::lastSocketError())) {
