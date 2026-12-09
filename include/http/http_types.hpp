@@ -15,6 +15,9 @@
 namespace http {
 
 class Session;
+namespace internal {
+class H2ServerConnection;
+}
 
 enum class HttpMethod
 {
@@ -223,6 +226,7 @@ public:
 
 private:
     friend class Session;
+    friend class internal::H2ServerConnection;
 
     // Frees spare strings once the ones kept hold more than maxBytes of
     // capacity, so one huge header does not stay with a recycled Session.

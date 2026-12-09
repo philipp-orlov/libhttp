@@ -10,8 +10,11 @@ the server and the load generator pinned to disjoint cores.
 is the libhttp counterpart of uWebSockets' HelloWorld:
 
 ```
-http_bench_hello [threads] [port]      # defaults: hardware threads, 8080
+http_bench_hello [threads] [port] [certificate key]   # defaults: hardware threads, 8080
 ```
+
+With a certificate and a key (and `-DHTTP_WITH_SSL=ON`), TLS listens on port + 1 as well. HTTP/2 is on: h2c by prior
+knowledge on the port, and h2 by ALPN over TLS.
 
 | Route          | Response                                  |
 |----------------|-------------------------------------------|
@@ -149,6 +152,70 @@ On the saturated single core roughly 90% of the time is now spent inside
 Run-to-run noise is around 5% for the single-thread rows and more for the
 multi-thread bombardier rows, which are client-bound. Repeat runs and compare
 medians before drawing conclusions from differences smaller than that.
+
+## HTTP/2 (December 2026)
+
+Another machine than the tables above: 20 ARM cores in two clusters (10 Cortex-X925 at 3.9 GHz, 10 Cortex-A725),
+Linux 7.0, GCC 13. The server ran on X925 cores 5-9, and the load generator on X925 cores 15-19, in the other
+cluster. The load generator for all servers was h2load (nghttp2 1.59.0, 5 threads). `--h1` gave the HTTP/1.1 rows.
+Each value is the median of 3 runs of 8 seconds after 2 seconds of warm-up.
+
+Servers:
+
+- libhttp: `http_bench_hello threads port cert.pem key.pem`, built `Release`. It serves h2c and HTTP/1.1 on the
+  port, and h2 and HTTP/1.1 over TLS on port + 1.
+- h2o 2.2.5 (the distribution package): `num-threads` set to the server threads, `file.dir` with an `index.html`
+  of `Hello, World!`. The access log was off.
+- nghttpd 1.59.0: `-n threads`, the same directory. nghttpd has no HTTP/1.1.
+- uWebSockets (master of the same day, `-O3 -flto`, no TLS): the HelloWorld above. uWebSockets has no HTTP/2, so it
+  has HTTP/1.1 rows only.
+
+h2o and nghttpd send a file, and libhttp and uWebSockets send a string from memory. h2o keeps open files in a cache,
+so the file costs it little.
+
+| Load                                               |     libhttp |         h2o |     nghttpd | uWebSockets |
+|----------------------------------------------------|------------:|------------:|------------:|------------:|
+| 1 thread, 64 conns, h2c, 1 stream each             |  190k req/s |  163k req/s |  158k req/s |          -- |
+| 1 thread, 64 conns, h2c, 16 streams each           | 1.90M req/s |  817k req/s |  878k req/s |          -- |
+| 1 thread, 64 conns, h2 TLS, 16 streams each        | 1.54M req/s |  826k req/s |  799k req/s |          -- |
+| 1 thread, 64 conns, HTTP/1.1                       |  193k req/s |  147k req/s |          -- |  196k req/s |
+| 1 thread, 64 conns, HTTP/1.1, 16 pipelined each    | 2.39M req/s |  253k req/s |          -- | 2.20M req/s |
+| 5 threads, 256 conns, h2c, 1 stream each           |  823k req/s |  834k req/s |  816k req/s |          -- |
+| 5 threads, 256 conns, h2c, 16 streams each         | 5.94M req/s | 3.82M req/s | 3.62M req/s |          -- |
+| 5 threads, 256 conns, h2 TLS, 16 streams each      | 5.18M req/s | 3.62M req/s | 3.34M req/s |          -- |
+| 5 threads, 256 conns, HTTP/1.1                     |  884k req/s |  810k req/s |          -- |  881k req/s |
+| 5 threads, 256 conns, HTTP/1.1, 16 pipelined each  | 8.72M req/s | 1.18M req/s |          -- | 8.81M req/s |
+
+With one stream at a time on each connection, each request waits for a round trip. The 5-thread rows with one
+stream or one request at a time, and the 5-thread pipelined row, are about the same for libhttp and uWebSockets, so
+the load generator limits them. The rows with 16 streams measure the server. There, libhttp reads all the frames that arrived, answers each stream, and sends all the
+answers in one write. With 16 streams, one core of libhttp answers 2.1 to 2.3 times as many requests as one
+core of h2o or nghttpd over h2c, and 1.8 to 1.9 times as many over TLS.
+
+On HTTP/1.1, one thread of libhttp and one of uWebSockets answer the same number of requests within the noise
+(about 5%) when each connection waits for each answer. With 16 requests pipelined on each connection, libhttp
+answers 9% more. Two things decide the HTTP/1.1 rows on this machine, and both were measured here:
+
+- The order in which epoll reports connections. With level triggering (uWebSockets' mode) a client thread gets its
+  answers close together and wakes less often: 0.48 wakeups of h2load per request, against 0.66 with edge
+  triggering. Each wakeup costs the server's core a cross-CPU interrupt. Pipelined connections are faster
+  edge-triggered. libhttp starts each connection level-triggered and makes it edge-triggered once it pipelines (or
+  multiplexes HTTP/2 streams).
+- Work per request in user space: one pass over each request line and header line, a response head sized once and
+  copied in one piece, and an idle timer that is moved only when a deadline comes earlier.
+
+Measure with nothing else listening on the port: a server left over from an earlier run takes a share of the
+connections, and the numbers then look like a difference between two servers that is not there.
+
+To run the same matrix:
+
+```sh
+taskset -c 5-9 build/http_bench_hello 5 19080 cert.pem key.pem &
+taskset -c 15-19 h2load -t 5 -c 256 -m 16 -D 8 --warm-up-time=2 http://127.0.0.1:19080/
+taskset -c 15-19 h2load -t 5 -c 256 -m 16 -D 8 --warm-up-time=2 https://127.0.0.1:19081/
+taskset -c 15-19 h2load --h1 -t 5 -c 256 -D 8 --warm-up-time=2 http://127.0.0.1:19080/
+taskset -c 15-19 h2load --h1 -t 5 -c 256 -m 16 -D 8 --warm-up-time=2 http://127.0.0.1:19080/   # pipelined
+```
 
 ## The io_uring backend
 

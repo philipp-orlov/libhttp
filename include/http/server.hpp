@@ -122,6 +122,17 @@ struct ServerConfig
     // through. Empty accepts any Origin.
     std::vector<std::string> allowedOrigins;
 
+    // HTTP/2 (RFC 9113): offered as "h2" in TLS ALPN (OpenSSL builds), and taken on a plain connection that starts
+    // with the HTTP/2 preface (h2c by prior knowledge). The same routes, handlers and static files serve both.
+    // WebSocket upgrades and raw routes stay HTTP/1.1: a browser opens those on a connection of their own.
+    bool http2 = true;
+    // Streams one HTTP/2 connection may have open at once (SETTINGS_MAX_CONCURRENT_STREAMS). Streams the peer
+    // resets while their handler still runs count too, up to twice this.
+    uint32_t http2MaxConcurrentStreams = 100;
+    // What a client may send ahead on each stream (SETTINGS_INITIAL_WINDOW_SIZE): large enough that an upload is
+    // not held back by the round trip.
+    uint32_t http2InitialWindowSize = 1024 * 1024;
+
     // Request headers a CORS preflight may be granted; others named in
     // Access-Control-Request-Headers are left out of the reply.
     std::vector<std::string> corsAllowedHeaders = {"Content-Type", "Authorization",

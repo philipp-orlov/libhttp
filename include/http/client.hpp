@@ -14,6 +14,10 @@
 //
 // https (`ClientRequest::tls`) goes through the TLS layer's client mode: TLS 1.2 or later, SNI, and the certificate
 // checked against the system's roots and the host name unless `verifyPeer` is off.
+//
+// HTTP/2 (`ClientOptions::http2`, `http2PriorKnowledge`): requests to one host share one connection as streams, as
+// many at once as the server allows. The handlers see what they see on HTTP/1.1, except that header names come in
+// lower case and the reason phrase is the standard one for the status (HTTP/2 carries none).
 #pragma once
 
 #include <chrono>
@@ -38,6 +42,11 @@ struct ClientOptions
     /// A name's address is used again for this long, and one lookup serves every connection waiting for it; 0: each
     /// connection looks the name up.
     std::chrono::milliseconds dnsTtl{30000};
+    /// https: offer HTTP/2 in ALPN, and use it when the server picks it (the OpenSSL build; SChannel stays on
+    /// HTTP/1.1). WebSockets stay on HTTP/1.1.
+    bool http2 = false;
+    /// http: speak HTTP/2 from the first byte (h2c by prior knowledge), for a server known to take it.
+    bool http2PriorKnowledge = false;
     bool verifyPeer = true;  ///< https: check the server's certificate and name
     std::string caFile;      ///< https: a PEM bundle of trusted roots; empty for the system's
 };

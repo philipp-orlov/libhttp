@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <limits>
 #include <new>
 
@@ -87,6 +88,19 @@ struct TokenTable
     }
 };
 constexpr TokenTable kTokenTable{};
+
+// A byte a header value may hold: visible characters, space, tab and obs-text; not CR, LF, other controls or DEL.
+struct ValueTable
+{
+    bool table[256] = {};
+    constexpr ValueTable()
+    {
+        for (int c = 32; c < 256; ++c)
+            table[c] = c != 127;
+        table[static_cast<unsigned char>('\t')] = true;
+    }
+};
+constexpr ValueTable kValueTable{};
 
 inline bool tokenCharacter(unsigned char value)
 {
@@ -193,6 +207,80 @@ size_t HttpParser::findLineEnd(std::string_view rest)
     return found;
 }
 
+// The ordinary request line, in one pass: a token method, a target with no escape, "HTTP/1.0" or "HTTP/1.1", CRLF.
+// The length of the line, or npos for anything else (an escape, a line not complete yet, an error): the full
+// parser takes that.
+size_t HttpParser::quickRequestLine(std::string_view rest, HttpRequest& out)
+{
+    const auto* p = reinterpret_cast<const unsigned char*>(rest.data());
+    const size_t n = rest.size();
+    size_t i = 0;
+    while (i < n && kTokenTable.table[p[i]])
+        ++i;
+    if (i == 0 || i >= n || p[i] != ' ')
+        return std::string_view::npos;
+    const size_t start = i + 1;
+    size_t query = std::string_view::npos;
+    size_t j = start;
+    for (; j < n && p[j] > 32 && p[j] != 127; ++j) {
+        if (p[j] == '%')
+            return std::string_view::npos;
+        if (p[j] == '?' && query == std::string_view::npos)
+            query = j;
+    }
+    if (j == start || n - j < 11 || p[j] != ' ' || std::memcmp(p + j + 1, "HTTP/1.", 7) != 0 ||
+        (p[j + 8] != '1' && p[j + 8] != '0') || p[j + 9] != '\r' || p[j + 10] != '\n')
+        return std::string_view::npos;
+
+    out.method = parseMethod(rest.substr(0, i));
+    const std::string_view target = rest.substr(start, j - start);
+    targetSpan_ = spanOf(target);
+    hasQuery_ = query != std::string_view::npos;
+    if (hasQuery_) {
+        querySpan_ = spanOf(rest.substr(query + 1, j - query - 1));
+        pathSpan_ = spanOf(rest.substr(start, query - start));
+    } else {
+        pathSpan_ = spanOf(target);
+    }
+    pathEscaped_ = false;
+    out.versionMajor = 1;
+    out.versionMinor = p[j + 8] - '0';
+    out.keepAlive = out.versionMinor != 0;
+    return j + 9;
+}
+
+// The ordinary header line, in one pass: a token name, a colon, valid value bytes, CRLF. The length of the line,
+// or npos for anything else, which the full parser takes.
+size_t HttpParser::quickHeaderLine(std::string_view rest, std::string_view& name, std::string_view& value)
+{
+    const auto* p = reinterpret_cast<const unsigned char*>(rest.data());
+    const size_t n = rest.size();
+    size_t i = 0;
+    while (i < n && kTokenTable.table[p[i]])
+        ++i;
+    if (i == 0 || i >= n || p[i] != ':')
+        return std::string_view::npos;
+    size_t j = i + 1;
+    // Eight bytes at a time while none is a control byte (tab included) or DEL; the byte loop takes the rest.
+    constexpr uint64_t kOnes = 0x0101010101010101ull, kHigh = 0x8080808080808080ull;
+    while (n - j >= 8) {
+        uint64_t word;
+        std::memcpy(&word, p + j, 8);
+        const uint64_t controls = (word - 0x20 * kOnes) & ~word & kHigh;
+        const uint64_t del = word ^ (0x7f * kOnes);
+        if (controls | ((del - kOnes) & ~del & kHigh))
+            break;
+        j += 8;
+    }
+    while (j < n && kValueTable.table[p[j]])
+        ++j;
+    if (n - j < 2 || p[j] != '\r' || p[j + 1] != '\n')
+        return std::string_view::npos;
+    name = rest.substr(0, i);
+    value = rest.substr(i + 1, j - i - 1);
+    return j;
+}
+
 ParseStatus HttpParser::needMore(size_t& consumed)
 {
     // Head bytes are never given up before the head is complete: the
@@ -296,6 +384,12 @@ bool HttpParser::parseHeaderLine(std::string_view line, HttpRequest&, std::strin
             return false;
         }
     }
+    return acceptHeader(name, value, error);
+}
+
+// A header line whose name and value are valid: trimmed, noted, and the fields the parser acts on taken in.
+bool HttpParser::acceptHeader(std::string_view name, std::string_view value, std::string& error)
+{
     while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
         value.remove_prefix(1);
     while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
@@ -455,6 +549,19 @@ ParseStatus HttpParser::parseImpl(std::string_view buf, size_t& consumed, HttpRe
         switch (state_) {
             case State::RequestLine: {
                 std::string_view rest = buf.substr(scanPos_);
+                if (lineScanned_ == 0) {
+                    const size_t quick = quickRequestLine(rest, out);
+                    if (quick != std::string_view::npos) {
+                        if (quick + 2 > maxHeaderBytes_ - headerBytes_) {
+                            error = "request line too long";
+                            return ParseStatus::Error;
+                        }
+                        headerBytes_ += quick + 2;
+                        scanPos_ += quick + 2;
+                        state_ = State::Headers;
+                        break;
+                    }
+                }
                 size_t rel = findLineEnd(rest);
                 if (rel == std::string_view::npos) {
                     if (rest.size() > maxHeaderBytes_ - headerBytes_) {
@@ -477,6 +584,21 @@ ParseStatus HttpParser::parseImpl(std::string_view buf, size_t& consumed, HttpRe
             }
             case State::Headers: {
                 std::string_view rest = buf.substr(scanPos_);
+                if (lineScanned_ == 0) {
+                    std::string_view name, value;
+                    const size_t quick = quickHeaderLine(rest, name, value);
+                    if (quick != std::string_view::npos) {
+                        if (quick + 2 > maxHeaderBytes_ - headerBytes_) {
+                            error = "headers too long";
+                            return ParseStatus::Error;
+                        }
+                        headerBytes_ += quick + 2;
+                        if (!acceptHeader(name, value, error))
+                            return ParseStatus::Error;
+                        scanPos_ += quick + 2;
+                        break;
+                    }
+                }
                 size_t rel = findLineEnd(rest);
                 if (rel == std::string_view::npos) {
                     if (rest.size() > maxHeaderBytes_ - headerBytes_) {

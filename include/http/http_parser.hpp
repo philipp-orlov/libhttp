@@ -109,6 +109,9 @@ private:
     ParseStatus parseImpl(std::string_view buf, size_t& consumed, HttpRequest& out,
                           std::string& error);
     bool parseHeaderLine(std::string_view line, HttpRequest& out, std::string& error);
+    bool acceptHeader(std::string_view name, std::string_view value, std::string& error);
+    size_t quickRequestLine(std::string_view rest, HttpRequest& out);
+    size_t quickHeaderLine(std::string_view rest, std::string_view& name, std::string_view& value);
     void materializeHead(std::string_view buf, HttpRequest& out);
     bool finalizeHeaders(HttpRequest& out, std::string& error);
     ParseStatus needMore(size_t& consumed);

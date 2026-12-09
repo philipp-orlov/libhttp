@@ -52,6 +52,8 @@ int main()
   `FloatParameter`, `StringParameter` (with a choice list), `SizeArrayParameter`
   and so on with ranges and defaults; `bindQuery` parses, validates and answers
   `400` with a readable message before your handler runs.
+- **HTTP/2** in the server and the client: h2 by ALPN, h2c by prior knowledge, its own HPACK, flood budgets, and
+  no allocation per request. See HTTP/2 below.
 - **WebSockets** with per-message and per-connection byte and frame caps,
   optional **TLS** (OpenSSL, or SChannel on Windows; opt-in) alongside or
   instead of plain HTTP,
@@ -99,6 +101,69 @@ and `receive(deadline, pingEvery)`, which answers the server's pings, reassemble
 an 8-aligned view of the next message. A warm connection allocates nothing per message. `wss://` works in a
 build with `HTTP_WITH_SSL`: the certificate chain and the host name (or IP) are verified against `caFile` or the system's
 roots (`insecureSkipVerify` is for tests); without it `connect` throws `WebSocketError::Kind::Tls`. The Windows SChannel build (`HTTP_TLS_SCHANNEL`) has no `wss://`.
+
+## HTTP/2
+
+The server and `http::Client` speak HTTP/2 (RFC 9113) with their own framing and HPACK (RFC 7541). There is no
+third-party dependency.
+
+The server:
+
+- Uses h2 on a TLS connection when the client selects it in ALPN. This needs the OpenSSL build. The SChannel build
+  offers only HTTP/1.1.
+- Uses h2c on the plain port when the first bytes are the HTTP/2 connection preface ("prior knowledge"). HTTP/1.1
+  requests on the same port work as before. The server does not accept `Upgrade: h2c`.
+- Sends each request to the same routes, handlers and static files as HTTP/1.1. Deferred handlers and stream routes
+  also work. One connection can have many requests in progress at the same time.
+- Keeps WebSocket and raw routes on HTTP/1.1. Clients open an HTTP/1.1 connection for them, because the server does
+  not advertise RFC 8441.
+
+`ServerConfig` fields:
+
+| Field                       | Default | Meaning                                                              |
+|-----------------------------|--------:|----------------------------------------------------------------------|
+| `http2`                     |  `true` | Accept HTTP/2: ALPN h2 on TLS, and h2c by prior knowledge.           |
+| `http2MaxConcurrentStreams` |   `100` | Streams a client can have open on one connection. More are refused.  |
+| `http2InitialWindowSize`    | 1 MiB   | Request body bytes a client can send on a stream before an update.   |
+
+The existing limits apply to each stream: `maxHeaderBytes` limits the header list, and `maxBodyBytes` limits the
+body (`431` and `413`). The server stops a connection with `GOAWAY ENHANCE_YOUR_CALM` when a client goes above one
+of these budgets in one second:
+
+| Budget                                                        | Frames each second                        |
+|---------------------------------------------------------------|-------------------------------------------|
+| Streams the client resets, and streams refused at the limit   | 200 + 2 × `http2MaxConcurrentStreams`     |
+| SETTINGS and PING                                             | 1000                                      |
+| Empty frames, and frames of unknown types                     | 100                                       |
+| PRIORITY frames, counted together with the line above         | 1000                                      |
+
+The first budget stops "rapid reset" (CVE-2023-44487). The server also refuses a new stream when its open streams,
+plus the handlers that continue after their streams were reset, reach 2 × `http2MaxConcurrentStreams`.
+
+The server also sends `GOAWAY ENHANCE_YOUR_CALM` when the header block of one request, with its CONTINUATION frames,
+gets larger than `maxHeaderBytes` + 16 KiB. The HPACK decoder stops when the decoded list becomes larger than
+`maxHeaderBytes`, so a small block cannot expand into a large one.
+
+The client:
+
+- `ClientOptions::http2` offers h2 in ALPN on https. When the server selects h2, all requests to that host go on one
+  connection as streams.
+- `ClientOptions::http2PriorKnowledge` speaks h2c on http from the first byte. Use it only for a server that accepts
+  h2c.
+- Queues requests above the server's stream limit until a stream ends. A request the server refused
+  (`REFUSED_STREAM`, or above the last stream of a `GOAWAY`) is sent again.
+- Gives the handlers the same calls as on HTTP/1.1. Header names are in lower case, and the reason phrase is the
+  standard one for the status.
+
+Verification:
+
+- h2spec 2.6.0 passes all 146 cases over TLS. Over h2c it passes 145. The one failure is case 3.5/2 (an invalid
+  preface), which gets an HTTP/1.1 `505` because the plain port also serves HTTP/1.1.
+- `http_alloc_budget` requires zero `operator new` calls for each HTTP/2 request: a GET, a GET with route
+  parameters, 16 streams in parallel, a 1 MiB POST answered from a worker, and a pooled 2 MiB answer.
+- `fuzz_hpack` and `fuzz_h2_server` run under ASan and UBSan. The server target checks that all output is complete
+  frames, and that no handler is left pending.
+- The client is tested against libhttp's own server, nghttpd and h2o, over h2c and TLS.
 
 ## JSON
 
@@ -280,6 +345,23 @@ offloads to the worker pool -- the shape any CPU-bound endpoint takes. Pass
 `--tls-cert`/`--tls-key` to also listen on HTTPS -- that needs a build with
 `-DHTTP_WITH_SSL=ON` (see Building above).
 
+Three small examples show HTTP/1.1 and HTTP/2 side by side. Each file starts with the commands that try it.
+
+| Example                       | Program                       | What it shows                                                     |
+|-------------------------------|-------------------------------|-------------------------------------------------------------------|
+| `examples/minimal_server.cpp` | `http_example_minimal_server` | One route on one port for HTTP/1.1 and h2c (prior knowledge).      |
+| `examples/tls_server.cpp`     | `http_example_tls_server`     | https with h2 and HTTP/1.1 by ALPN, a handler on a worker, a POST. |
+| `examples/client.cpp`         | `http_example_client`         | `http::Client` over HTTP/1.1 or HTTP/2, one request or many.       |
+
+`http_example_tls_server` needs `-DHTTP_WITH_SSL=ON`. For example, run 50 requests that each take 100 ms on a
+worker:
+
+```sh
+build/http_example_tls_server certificate.pem key.pem 8080 &
+build/http_example_client -k -n 50 https://127.0.0.1:8081/later           # HTTP/1.1: 8 connections
+build/http_example_client --http2 -k -n 50 https://127.0.0.1:8081/later   # HTTP/2: 1 connection, 50 streams
+```
+
 ## Tests
 
 On Windows, `ctest` passes without TLS, with OpenSSL and with SChannel (2026-12-02). The SChannel build has only the TLS duplex
@@ -313,13 +395,20 @@ view must follow the data into the new block before the old block is reused.
 The request path is built to do the minimum the kernel requires and nothing
 more:
 
-- **epoll, edge-triggered, registered once.** A connection is added to epoll
+- **epoll, registered once.** A connection is added to epoll
   when accepted and removed when closed; `EPOLLOUT` is added only while a
   write is actually blocked. Readiness is tracked in flags, so a read issued
-  right after a response waits for the next edge instead of paying for a
+  right after a response waits for epoll instead of paying for a
   `recv` that would only return `EAGAIN`. Steady state is one `recv` and one
   `send` per request, plus an `epoll_wait` amortized over every ready
   connection.
+- **The trigger mode that suits the client.** A connection starts
+  level-triggered: epoll then keeps the order of the connections from one
+  round to the next, a client thread gets its answers close together, and
+  it wakes less often. A connection that pipelines HTTP/1.1 requests or
+  multiplexes HTTP/2 streams goes edge-triggered, which serves it faster.
+  Each choice is worth about 10% on its own load, all of it in the kernel.
+  The change is one `epoll_ctl`, once per connection.
 - **Corked output.** A response is appended to the connection's output buffer
   rather than sent on the spot; everything appended while the input at hand
   is being worked through goes to the socket in one `send`. A client that
@@ -394,6 +483,17 @@ taskset -c 0-23 build/http_bench_hello 12 8080 &
 taskset -c 24-47 bombardier -c 256 -d 10s --fasthttp http://127.0.0.1:8080/
 taskset -c 24-47 wrk -t 12 -c 256 -d 10s -s benchmarks/pipeline.lua http://127.0.0.1:8080/ -- 16
 ```
+
+### HTTP/2, and HTTP/1.1 on another machine
+
+On a 20-core ARM machine, with h2load as the load generator and 16 streams on each of 64 connections, one server
+thread of libhttp answers 1.90M requests per second over h2c and 1.54M over TLS. h2o 2.2.5 answers 817k and 826k, and
+nghttpd answers 878k and 799k. With 5 threads, libhttp answers 5.94M over h2c and 5.18M over TLS.
+
+Over HTTP/1.1 on the same machine, one thread of libhttp answers 193k requests per second against uWebSockets' 196k
+when each connection waits for each answer (the same within the noise), and 2.39M against 2.20M with 16 requests
+pipelined on each connection. With 5 threads both answer about 880k, and 8.7M to 8.8M pipelined (the load generator
+limits those rows). `benchmarks/benchmarks.md` has the full table, the procedure, and what decides the HTTP/1.1 rows.
 
 ### io_uring
 

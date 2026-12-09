@@ -9,6 +9,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <deque>
@@ -17,6 +18,9 @@
 
 #include "net/connect.hpp"
 #include "http/base64.hpp"
+#include "http/http_types.hpp"
+#include "http/internal/h2_frame.hpp"
+#include "http/internal/hpack.hpp"
 #include "http/internal/tls_stream.hpp"
 #include "http/thread_pool.hpp"
 #include "http/utf8.hpp"
@@ -58,6 +62,10 @@ bool containsTokenNoCase(std::string_view list, std::string_view token)
 }  // namespace
 
 struct Exchange;
+
+// HTTP/2: what the server may send ahead on a stream, and on the whole connection.
+constexpr std::uint32_t kH2StreamWindow = 1u << 20;
+constexpr std::uint32_t kH2ConnectionWindow = 16u << 20;
 
 /// A connection to one host and port: in use by one exchange, or idle in the pool.
 struct Conn
@@ -120,6 +128,48 @@ struct Exchange
     ClientWebSocketHandlers webSocketHandlers;
     std::uint64_t timeoutTimer = 0;
     std::unique_ptr<net::TcpConnect> connecting;
+    /// The connection being opened for this exchange decides, by its protocol, for the requests that wait on it.
+    bool negotiating = false;
+    // HTTP/2: the session this exchange is a stream of (the connection is the session's), and its stream.
+    std::shared_ptr<struct H2Session> h2;
+    std::uint32_t stream = 0;
+    std::int64_t sendWindow = 0;
+    std::size_t bodySent = 0;
+    std::uint32_t unacknowledged = 0;
+    bool headDelivered = false;
+};
+
+/// One HTTP/2 connection to a host: the streams on it, the windows, and HPACK in both directions.
+struct H2Session
+{
+    std::string key;
+    std::shared_ptr<Conn> conn;
+    http::hpack::Encoder encoder;
+    http::hpack::Decoder decoder;
+    std::map<std::uint32_t, std::uint64_t> streams;  ///< stream -> exchange id
+    std::uint32_t nextStream = 1;
+    std::uint32_t peerMaxStreams = 100;  ///< until the server's SETTINGS say otherwise
+    std::uint32_t peerInitialWindow = h2::kDefaultWindow;
+    std::uint32_t peerMaxFrame = h2::kDefaultMaxFrameSize;
+    std::int64_t sendWindow = h2::kDefaultWindow;
+    std::uint64_t unacknowledged = 0;
+    std::string in;
+    std::string out;      ///< frames queued behind the write in flight
+    std::string writing;  ///< the frames being written
+    std::string headerBlock;
+    std::uint32_t continuation = 0;
+    bool continuationEnd = false;
+    std::string decoded;
+    std::vector<http::hpack::Field> fields;
+    std::vector<std::uint64_t> blocked;  ///< exchanges whose body waits for a window
+    bool goingAway = false;
+    bool dead = false;
+    std::uint64_t idleTimer = 0;
+
+    bool usable() const
+    {
+        return !dead && !goingAway && conn->isOpen() && streams.size() < peerMaxStreams && nextStream < 0x7fffffff;
+    }
 };
 
 struct Client::Impl : std::enable_shared_from_this<Client::Impl>
@@ -142,7 +192,13 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
     std::map<std::string, Resolved> dns;                          ///< host:port -> its address, until `dnsTtl` is up
     std::map<std::string, std::vector<std::uint64_t>> resolving;  ///< host:port being looked up -> exchanges waiting
     bool closed = false;
-    internal::TlsContext tlsContext;  ///< made with the first https request
+    internal::TlsContext tlsContext;    ///< made with the first https request
+    internal::TlsContext tlsContextH2;  ///< the same, offering h2 in ALPN
+    std::map<std::string, std::vector<std::shared_ptr<H2Session>>> sessions;
+    /// A connection is being opened to the host whose protocol is not known yet: the requests waiting for it.
+    std::map<std::string, std::vector<std::uint64_t>> negotiating;
+    /// Hosts whose server chose http/1.1 in ALPN: requests to them open connections without waiting on one another.
+    std::map<std::string, bool> http1Hosts;
 
     Impl(net::IoLoop& l, ClientOptions o) : loop(l), options(o) {}
 
@@ -170,6 +226,27 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             }
         }
         const std::string key = keyOf(e->request);
+        const bool h2 = !e->webSocket && wantsHttp2(e->request) && !http1Hosts.count(key);
+        if (h2) {
+            bool full = false;
+            for (const auto& session : sessions[key]) {
+                if (session->usable()) {
+                    ++reused;
+                    openStream(session, e);
+                    return;
+                }
+                full = full || (!session->dead && !session->goingAway);
+            }
+            if (full) {
+                waiting[key].push_back(id);  // a stream of the session once one ends
+                return;
+            }
+            const auto pending = negotiating.find(key);
+            if (pending != negotiating.end()) {
+                pending->second.push_back(id);  // joins that connection if it turns out HTTP/2
+                return;
+            }
+        }
         auto& pool = idle[key];
         while (!pool.empty() && !e->webSocket) {
             std::shared_ptr<Conn> c = pool.back();
@@ -192,8 +269,14 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         }
         ++active[key];
         e->stage = Exchange::Stage::Connecting;
+        if (h2) {
+            negotiating[key];
+            e->negotiating = true;
+        }
         resolve(e);
     }
+
+    bool wantsHttp2(const ClientRequest& r) const { return r.tls ? options.http2 : options.http2PriorKnowledge; }
 
     void resolve(const std::shared_ptr<Exchange>& e)
     {
@@ -283,18 +366,52 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         c->key = keyOf(e->request);
         c->tcp = std::make_shared<net::TcpConnection>(loop, fd);
         e->conn = c;
+        const bool h2 = !e->webSocket && wantsHttp2(e->request);
         if (e->request.tls) {
             try {
-                if (!tlsContext)
-                    tlsContext = internal::makeClientTlsContext(options.verifyPeer, options.caFile);
-                c->tls = std::make_shared<internal::TlsStream>(c->tcp, tlsContext, e->request.host);
+                internal::TlsContext& context = h2 ? tlsContextH2 : tlsContext;
+                if (!context)
+                    context = internal::makeClientTlsContext(options.verifyPeer, options.caFile, h2);
+                c->tls = std::make_shared<internal::TlsStream>(c->tcp, context, e->request.host);
             } catch (const std::exception& error) {
                 c->close();
                 fail(e->id, EPROTO, error.what(), false);
                 return;
             }
         }
-        send(e);
+        if (!h2) {
+            send(e);
+            return;
+        }
+        if (!e->request.tls) {
+            beginSession(e);
+            return;
+        }
+        // The handshake first: a write of nothing completes once it is done, and ALPN has chosen.
+        std::weak_ptr<Impl> weak = shared_from_this();
+        const std::uint64_t id = e->id;
+        static const unsigned char kNothing = 0;
+        c->tls->asyncWrite(&kNothing, 0, [weak, id](net::IoResult res) {
+            auto self = weak.lock();
+            if (!self)
+                return;
+            const auto it = self->exchanges.find(id);
+            if (it == self->exchanges.end())
+                return;
+            const std::shared_ptr<Exchange> ex = it->second;
+            if (!res.ok || !ex->conn) {
+                self->connectionFailed(ex, res.errorCode ? res.errorCode : ECONNRESET);
+                return;
+            }
+            if (ex->conn->tls->selectedProtocol() == "h2") {
+                self->beginSession(ex);
+                return;
+            }
+            const std::string key = self->keyOf(ex->request);
+            self->http1Hosts[key] = true;
+            self->protocolKnown(key, ex);
+            self->send(ex);
+        });
     }
 
     void send(const std::shared_ptr<Exchange>& e)
@@ -538,6 +655,558 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             case Exchange::Body::None: break;
         }
         return true;
+    }
+
+    // ---------------------------------------------------------------- HTTP/2 ---
+
+    /// The connection `e` opened has settled its protocol: the requests that waited for it go on, onto the session
+    /// if there is one now, or each to a connection of its own.
+    void protocolKnown(const std::string& key, const std::shared_ptr<Exchange>& e)
+    {
+        e->negotiating = false;
+        const auto it = negotiating.find(key);
+        if (it == negotiating.end())
+            return;
+        const std::vector<std::uint64_t> ids = std::move(it->second);
+        negotiating.erase(it);
+        for (const std::uint64_t id : ids)
+            start(id);
+    }
+
+    /// `e`'s connection speaks HTTP/2: it becomes a session, with `e` its first stream.
+    void beginSession(const std::shared_ptr<Exchange>& e)
+    {
+        auto s = std::make_shared<H2Session>();
+        s->key = keyOf(e->request);
+        s->conn = std::move(e->conn);
+        sessions[s->key].push_back(s);
+        s->out.assign(h2::kPreface.data(), h2::kPreface.size());
+        h2::putFrameHeader(s->out, 12, h2::FrameType::Settings, 0, 0);
+        h2::putSetting(s->out, h2::Setting::EnablePush, 0);
+        h2::putSetting(s->out, h2::Setting::InitialWindowSize, kH2StreamWindow);
+        h2::putWindowUpdate(s->out, 0, kH2ConnectionWindow - h2::kDefaultWindow);
+        openStream(s, e);
+        readSession(s);
+        protocolKnown(s->key, e);
+    }
+
+    void openStream(const std::shared_ptr<H2Session>& s, const std::shared_ptr<Exchange>& e)
+    {
+        if (s->idleTimer) {
+            loop.cancelTimer(s->idleTimer);
+            s->idleTimer = 0;
+        }
+        const ClientRequest& r = e->request;
+        e->h2 = s;
+        e->stream = s->nextStream;
+        s->nextStream += 2;
+        s->streams[e->stream] = e->id;
+        e->sendWindow = s->peerInitialWindow;
+        e->bodySent = 0;
+        e->unacknowledged = 0;
+        e->headDelivered = false;
+        e->gotBytes = false;
+        e->stage = Exchange::Stage::Head;
+
+        std::string block;
+        s->encoder.begin(block);
+        s->encoder.header(block, ":method", r.method);
+        s->encoder.header(block, ":scheme", r.tls ? "https" : "http");
+        std::string authority;
+        bool hasLength = false;
+        for (const auto& [name, value] : r.headers) {
+            if (equalsNoCase(name, "host"))
+                authority = value;
+            hasLength = hasLength || equalsNoCase(name, "content-length");
+        }
+        if (authority.empty()) {
+            const bool v6 = r.host.find(':') != std::string::npos;
+            authority = v6 ? "[" + r.host + "]" : r.host;
+            if (r.port != (r.tls ? 443 : 80))
+                authority += ":" + std::to_string(r.port);
+        }
+        s->encoder.header(block, ":authority", authority);
+        s->encoder.header(block, ":path", r.target.empty() ? "/" : r.target);
+        for (const auto& [name, value] : r.headers) {
+            if (equalsNoCase(name, "host") || equalsNoCase(name, "connection") || equalsNoCase(name, "keep-alive") ||
+                equalsNoCase(name, "proxy-connection") || equalsNoCase(name, "transfer-encoding") ||
+                equalsNoCase(name, "upgrade") || (equalsNoCase(name, "te") && !equalsNoCase(value, "trailers")))
+                continue;  // HTTP/1.1's, which HTTP/2 refuses (RFC 9113 §8.2.2)
+            s->encoder.header(block, name, value);
+        }
+        if (!hasLength && (!r.body.empty() || r.method == "POST" || r.method == "PUT" || r.method == "PATCH"))
+            s->encoder.header(block, "content-length", std::to_string(r.body.size()));
+        for (std::size_t offset = 0, first = 1; first || offset < block.size(); first = 0) {
+            const std::size_t length = std::min<std::size_t>(block.size() - offset, s->peerMaxFrame);
+            std::uint8_t flags = offset + length == block.size() ? h2::kEndHeaders : 0;
+            if (first && r.body.empty())
+                flags |= h2::kEndStream;
+            h2::putFrameHeader(s->out, std::uint32_t(length),
+                               first ? h2::FrameType::Headers : h2::FrameType::Continuation, flags, e->stream);
+            s->out.append(block, offset, length);
+            offset += length;
+        }
+        if (!r.body.empty())
+            pumpBody(s, e);
+        flushSession(s);
+    }
+
+    /// As much of `e`'s body as the windows allow; the rest waits for a WINDOW_UPDATE.
+    void pumpBody(const std::shared_ptr<H2Session>& s, const std::shared_ptr<Exchange>& e)
+    {
+        const std::string& body = e->request.body;
+        while (e->bodySent < body.size()) {
+            const std::int64_t window = std::min(e->sendWindow, s->sendWindow);
+            if (window <= 0) {
+                if (std::find(s->blocked.begin(), s->blocked.end(), e->id) == s->blocked.end())
+                    s->blocked.push_back(e->id);
+                return;
+            }
+            const std::size_t length = std::size_t(
+                std::min<std::int64_t>(std::min<std::int64_t>(std::int64_t(body.size() - e->bodySent), window),
+                                       s->peerMaxFrame));
+            const bool last = e->bodySent + length == body.size();
+            h2::putFrameHeader(s->out, std::uint32_t(length), h2::FrameType::Data, last ? h2::kEndStream : 0,
+                               e->stream);
+            s->out.append(body, e->bodySent, length);
+            e->bodySent += length;
+            e->sendWindow -= std::int64_t(length);
+            s->sendWindow -= std::int64_t(length);
+        }
+        unblock(s, e->id);
+    }
+
+    void unblock(const std::shared_ptr<H2Session>& s, std::uint64_t id)
+    {
+        s->blocked.erase(std::remove(s->blocked.begin(), s->blocked.end(), id), s->blocked.end());
+    }
+
+    void pumpBlocked(const std::shared_ptr<H2Session>& s)
+    {
+        const std::vector<std::uint64_t> ids = s->blocked;
+        for (const std::uint64_t id : ids) {
+            const auto it = exchanges.find(id);
+            if (it == exchanges.end() || it->second->h2 != s)
+                unblock(s, id);
+            else
+                pumpBody(s, it->second);
+        }
+    }
+
+    void flushSession(const std::shared_ptr<H2Session>& s)
+    {
+        if (s->dead || !s->writing.empty() || s->out.empty())
+            return;
+        s->writing.swap(s->out);
+        std::weak_ptr<Impl> weak = shared_from_this();
+        std::weak_ptr<H2Session> weakSession = s;
+        s->conn->write(reinterpret_cast<const unsigned char*>(s->writing.data()), s->writing.size(),
+                       [weak, weakSession](net::IoResult res) {
+                           auto self = weak.lock();
+                           auto session = weakSession.lock();
+                           if (!self || !session || session->dead)
+                               return;
+                           session->writing.clear();
+                           if (!res.ok) {
+                               self->sessionLost(session, res.errorCode ? res.errorCode : EPIPE);
+                               return;
+                           }
+                           self->flushSession(session);
+                       });
+    }
+
+    void readSession(const std::shared_ptr<H2Session>& s)
+    {
+        std::weak_ptr<Impl> weak = shared_from_this();
+        std::weak_ptr<H2Session> weakSession = s;
+        s->conn->read([weak, weakSession](net::IoResult res) {
+            auto self = weak.lock();
+            auto session = weakSession.lock();
+            if (!self || !session || session->dead)
+                return;
+            if (!res.ok || res.bytes == 0) {
+                self->sessionLost(session, res.ok ? ECONNRESET : (res.errorCode ? res.errorCode : ECONNRESET));
+                return;
+            }
+            session->in.append(reinterpret_cast<const char*>(res.data), res.bytes);
+            if (self->sessionFrames(session)) {
+                self->flushSession(session);
+                self->readSession(session);
+            }
+        });
+    }
+
+    /// The frames in `s->in`; false when the session ended here.
+    bool sessionFrames(const std::shared_ptr<H2Session>& s)
+    {
+        std::size_t at = 0;
+        const auto* bytes = reinterpret_cast<const unsigned char*>(s->in.data());
+        while (s->in.size() - at >= h2::kFrameHeaderSize) {
+            const h2::FrameHeader frame = h2::parseFrameHeader(bytes + at);
+            if (frame.length > h2::kDefaultMaxFrameSize)
+                return sessionError(s, h2::Error::FrameSizeError, "frame too large");
+            if (s->in.size() - at < h2::kFrameHeaderSize + frame.length)
+                break;
+            const unsigned char* payload = bytes + at + h2::kFrameHeaderSize;
+            at += h2::kFrameHeaderSize + frame.length;
+            if (!sessionFrame(s, frame, payload))
+                return false;
+            bytes = reinterpret_cast<const unsigned char*>(s->in.data());  // (a handler cannot touch `in`, but be safe)
+        }
+        s->in.erase(0, at);
+        return true;
+    }
+
+    bool sessionFrame(const std::shared_ptr<H2Session>& s, const h2::FrameHeader& frame, const unsigned char* p)
+    {
+        if (s->continuation && (frame.type != h2::FrameType::Continuation || frame.stream != s->continuation))
+            return sessionError(s, h2::Error::ProtocolError, "CONTINUATION expected");
+        switch (frame.type) {
+            case h2::FrameType::Data: {
+                if (frame.stream == 0)
+                    return sessionError(s, h2::Error::ProtocolError, "DATA on stream 0");
+                std::size_t offset = 0, length = frame.length;
+                if (frame.flags & h2::kPadded) {
+                    if (frame.length < 1 || p[0] >= frame.length)
+                        return sessionError(s, h2::Error::ProtocolError, "DATA padding");
+                    offset = 1;
+                    length = frame.length - 1 - p[0];
+                }
+                s->unacknowledged += frame.length;
+                if (s->unacknowledged >= kH2ConnectionWindow / 2) {
+                    h2::putWindowUpdate(s->out, 0, std::uint32_t(s->unacknowledged));
+                    s->unacknowledged = 0;
+                }
+                const std::shared_ptr<Exchange> e = streamExchange(s, frame.stream);
+                if (!e)
+                    return true;  // a stream we reset
+                e->gotBytes = true;
+                const bool end = (frame.flags & h2::kEndStream) != 0;
+                if (!end) {
+                    e->unacknowledged += frame.length;
+                    if (e->unacknowledged >= kH2StreamWindow / 2) {
+                        h2::putWindowUpdate(s->out, e->stream, e->unacknowledged);
+                        e->unacknowledged = 0;
+                    }
+                }
+                if (length) {
+                    deliver(e, std::string_view(reinterpret_cast<const char*>(p + offset), length));
+                    if (exchanges.find(e->id) == exchanges.end())
+                        return !s->dead;  // canceled from the handler
+                }
+                if (end)
+                    finishStream(s, e);
+                return !s->dead;
+            }
+            case h2::FrameType::Headers: {
+                if (frame.stream == 0)
+                    return sessionError(s, h2::Error::ProtocolError, "HEADERS on stream 0");
+                std::size_t offset = 0, padding = 0;
+                if (frame.flags & h2::kPadded) {
+                    if (frame.length < 1)
+                        return sessionError(s, h2::Error::ProtocolError, "HEADERS padding");
+                    padding = p[0];
+                    offset = 1;
+                }
+                if (frame.flags & h2::kPriority)
+                    offset += 5;
+                if (offset + padding > frame.length)
+                    return sessionError(s, h2::Error::ProtocolError, "HEADERS padding");
+                s->headerBlock.assign(reinterpret_cast<const char*>(p + offset), frame.length - offset - padding);
+                if (!(frame.flags & h2::kEndHeaders)) {
+                    s->continuation = frame.stream;
+                    s->continuationEnd = (frame.flags & h2::kEndStream) != 0;
+                    return true;
+                }
+                return headersDone(s, frame.stream, (frame.flags & h2::kEndStream) != 0);
+            }
+            case h2::FrameType::Continuation: {
+                if (!s->continuation)
+                    return sessionError(s, h2::Error::ProtocolError, "CONTINUATION without HEADERS");
+                s->headerBlock.append(reinterpret_cast<const char*>(p), frame.length);
+                if (s->headerBlock.size() > 1024 * 1024)
+                    return sessionError(s, h2::Error::EnhanceYourCalm, "header block too large");
+                if (!(frame.flags & h2::kEndHeaders))
+                    return true;
+                const std::uint32_t stream = s->continuation;
+                s->continuation = 0;
+                return headersDone(s, stream, s->continuationEnd);
+            }
+            case h2::FrameType::RstStream: {
+                if (frame.length != 4 || frame.stream == 0)
+                    return sessionError(s, h2::Error::ProtocolError, "RST_STREAM");
+                const std::shared_ptr<Exchange> e = streamExchange(s, frame.stream);
+                if (!e)
+                    return true;
+                const std::uint32_t code = h2::read32(p);
+                if (code == std::uint32_t(h2::Error::RefusedStream) && !e->retried) {
+                    retry(s, e);  // RFC 9113 §8.7: the server did not process it
+                    sessionIdle(s);
+                    return !s->dead;
+                }
+                if (code == std::uint32_t(h2::Error::NoError) && e->headDelivered) {
+                    finishStream(s, e);  // the server needs no more of the request (§8.1)
+                    return !s->dead;
+                }
+                failStream(s, e, ECONNRESET, "The server reset the stream (HTTP/2 error " + std::to_string(code) + ")",
+                           false);
+                return !s->dead;
+            }
+            case h2::FrameType::Settings: {
+                if (frame.stream != 0)
+                    return sessionError(s, h2::Error::ProtocolError, "SETTINGS on a stream");
+                if (frame.flags & h2::kAck)
+                    return true;
+                if (frame.length % 6)
+                    return sessionError(s, h2::Error::FrameSizeError, "SETTINGS size");
+                for (std::size_t at = 0; at < frame.length; at += 6) {
+                    const auto id = static_cast<h2::Setting>(std::uint16_t(p[at]) << 8 | p[at + 1]);
+                    const std::uint32_t value = h2::read32(p + at + 2);
+                    switch (id) {
+                        case h2::Setting::HeaderTableSize: s->encoder.setPeerTableSize(value); break;
+                        case h2::Setting::MaxConcurrentStreams: s->peerMaxStreams = value; break;
+                        case h2::Setting::InitialWindowSize: {
+                            if (value > h2::kMaxWindow)
+                                return sessionError(s, h2::Error::FlowControlError, "INITIAL_WINDOW_SIZE");
+                            const std::int64_t delta = std::int64_t(value) - s->peerInitialWindow;
+                            for (const auto& [stream, id] : s->streams) {
+                                const auto it = exchanges.find(id);
+                                if (it != exchanges.end())
+                                    it->second->sendWindow += delta;
+                            }
+                            s->peerInitialWindow = value;
+                            break;
+                        }
+                        case h2::Setting::MaxFrameSize:
+                            if (value < h2::kDefaultMaxFrameSize || value > h2::kMaxMaxFrameSize)
+                                return sessionError(s, h2::Error::ProtocolError, "MAX_FRAME_SIZE");
+                            s->peerMaxFrame = value;
+                            break;
+                        default: break;
+                    }
+                }
+                h2::putFrameHeader(s->out, 0, h2::FrameType::Settings, h2::kAck, 0);
+                pumpBlocked(s);
+                return true;
+            }
+            case h2::FrameType::Ping:
+                if (frame.length != 8 || frame.stream != 0)
+                    return sessionError(s, h2::Error::ProtocolError, "PING");
+                if (!(frame.flags & h2::kAck)) {
+                    h2::putFrameHeader(s->out, 8, h2::FrameType::Ping, h2::kAck, 0);
+                    s->out.append(reinterpret_cast<const char*>(p), 8);
+                }
+                return true;
+            case h2::FrameType::Goaway: {
+                if (frame.length < 8)
+                    return sessionError(s, h2::Error::FrameSizeError, "GOAWAY size");
+                const std::uint32_t last = h2::read32(p) & 0x7fffffff;
+                s->goingAway = true;
+                // Streams above `last` were not processed: they go again on another connection.
+                std::vector<std::shared_ptr<Exchange>> again;
+                for (const auto& [stream, id] : s->streams)
+                    if (stream > last)
+                        if (const auto it = exchanges.find(id); it != exchanges.end())
+                            again.push_back(it->second);
+                for (const auto& e : again)
+                    retry(s, e);
+                sessionIdle(s);
+                return !s->dead;
+            }
+            case h2::FrameType::WindowUpdate: {
+                if (frame.length != 4)
+                    return sessionError(s, h2::Error::FrameSizeError, "WINDOW_UPDATE size");
+                const std::uint32_t increment = h2::read32(p) & 0x7fffffff;
+                if (frame.stream == 0) {
+                    s->sendWindow += increment;
+                } else if (const std::shared_ptr<Exchange> e = streamExchange(s, frame.stream)) {
+                    e->sendWindow += increment;
+                }
+                pumpBlocked(s);
+                return true;
+            }
+            case h2::FrameType::PushPromise: return sessionError(s, h2::Error::ProtocolError, "PUSH_PROMISE");
+            default: return true;
+        }
+    }
+
+    std::shared_ptr<Exchange> streamExchange(const std::shared_ptr<H2Session>& s, std::uint32_t stream)
+    {
+        const auto found = s->streams.find(stream);
+        if (found == s->streams.end())
+            return nullptr;
+        const auto it = exchanges.find(found->second);
+        return it == exchanges.end() ? nullptr : it->second;
+    }
+
+    bool headersDone(const std::shared_ptr<H2Session>& s, std::uint32_t stream, bool endStream)
+    {
+        s->decoded.clear();
+        if (s->decoder.decode(reinterpret_cast<const std::uint8_t*>(s->headerBlock.data()), s->headerBlock.size(),
+                              s->decoded, s->fields, 1024 * 1024) == http::hpack::Decoder::Result::Error)
+            return sessionError(s, h2::Error::CompressionError, "bad header block");
+        const std::shared_ptr<Exchange> e = streamExchange(s, stream);
+        if (!e)
+            return true;
+        e->gotBytes = true;
+        if (!e->headDelivered) {
+            ClientResponseHead head;
+            for (const auto& f : s->fields) {
+                const std::string_view name(s->decoded.data() + f.nameOffset, f.nameLength);
+                const std::string_view value(s->decoded.data() + f.valueOffset, f.valueLength);
+                if (name == ":status")
+                    head.status = std::atoi(std::string(value).c_str());
+                else if (!name.empty() && name.front() != ':')
+                    head.headers.emplace_back(std::string(name), std::string(value));
+            }
+            if (head.status < 100 || head.status > 999) {
+                failStream(s, e, EPROTO, "Bad HTTP/2 response: no :status", true);
+                return !s->dead;
+            }
+            if (head.status < 200)
+                return true;  // an interim answer (100 Continue): the real one follows
+            head.reason = reasonPhrase(head.status);
+            e->headDelivered = true;
+            e->stage = Exchange::Stage::Body;
+            if (e->handlers.onHead)
+                e->handlers.onHead(std::move(head));
+            if (exchanges.find(e->id) == exchanges.end())
+                return !s->dead;  // canceled from the handler
+        }
+        if (endStream)
+            finishStream(s, e);  // (a second block is the trailers: dropped)
+        return !s->dead;
+    }
+
+    void finishStream(const std::shared_ptr<H2Session>& s, const std::shared_ptr<Exchange>& e)
+    {
+        if (!e->headDelivered) {
+            failStream(s, e, EPROTO, "The HTTP/2 stream ended without a response", false);
+            return;
+        }
+        s->streams.erase(e->stream);
+        unblock(s, e->id);
+        e->h2.reset();
+        e->stage = Exchange::Stage::Done;
+        clearTimers(e);
+        exchanges.erase(e->id);
+        const auto onEnd = std::move(e->handlers.onEnd);
+        e->handlers.onEnd = nullptr;
+        if (onEnd)
+            onEnd();
+        sessionIdle(s);
+    }
+
+    /// `e` ends with an error; the session goes on. `reset`: tell the server (never in answer to its own reset).
+    void failStream(const std::shared_ptr<H2Session>& s, const std::shared_ptr<Exchange>& e, int code,
+                    std::string message, bool reset)
+    {
+        s->streams.erase(e->stream);
+        unblock(s, e->id);
+        if (reset)
+            h2::putRstStream(s->out, e->stream, h2::Error::ProtocolError);
+        e->h2.reset();
+        e->stage = Exchange::Stage::Waiting;  // (a stream holds no connection slot of its own)
+        fail(e->id, code, std::move(message), false);
+        sessionIdle(s);
+    }
+
+    /// `e` goes again from the start, on another connection (or this one, if it is still usable).
+    void retry(const std::shared_ptr<H2Session>& s, const std::shared_ptr<Exchange>& e)
+    {
+        s->streams.erase(e->stream);
+        unblock(s, e->id);
+        e->h2.reset();
+        e->retried = true;
+        e->stage = Exchange::Stage::Waiting;
+        start(e->id);
+    }
+
+    /// A session with no stream left: closed if the server is going away, kept for idleTimeout otherwise.
+    void sessionIdle(const std::shared_ptr<H2Session>& s)
+    {
+        // A stream ended: the requests that wait for one go on.
+        for (std::size_t n = waiting[s->key].size(); n > 0 && s->usable(); --n)
+            next(s->key);
+        if (s->dead || !s->streams.empty())
+            return;
+        if (s->goingAway || closed) {
+            closeSession(s);
+            return;
+        }
+        if (s->idleTimer)
+            return;
+        std::weak_ptr<Impl> weak = shared_from_this();
+        std::weak_ptr<H2Session> weakSession = s;
+        try {
+            s->idleTimer = loop.addTimer(options.idleTimeout, [weak, weakSession] {
+                auto self = weak.lock();
+                auto session = weakSession.lock();
+                if (self && session) {
+                    session->idleTimer = 0;
+                    self->closeSession(session);
+                }
+            });
+        } catch (const std::exception&) {
+            closeSession(s);
+        }
+    }
+
+    bool sessionError(const std::shared_ptr<H2Session>& s, h2::Error error, const char* why)
+    {
+        h2::putGoaway(s->out, 0, error, why);
+        flushSession(s);
+        sessionLost(s, EPROTO);
+        return false;
+    }
+
+    void closeSession(const std::shared_ptr<H2Session>& s)
+    {
+        if (s->dead)
+            return;
+        if (s->streams.empty() && s->conn->isOpen()) {
+            h2::putGoaway(s->out, 0, h2::Error::NoError);
+            flushSession(s);
+        }
+        sessionLost(s, ECONNRESET);
+    }
+
+    /// The session's connection is gone: its streams fail, or go again when nothing came back for them yet.
+    void sessionLost(const std::shared_ptr<H2Session>& s, int code)
+    {
+        if (s->dead)
+            return;
+        s->dead = true;
+        if (s->idleTimer) {
+            loop.cancelTimer(s->idleTimer);
+            s->idleTimer = 0;
+        }
+        auto& list = sessions[s->key];
+        list.erase(std::remove(list.begin(), list.end(), s), list.end());
+        --active[s->key];
+        // Closed once what is queued (a GOAWAY) has had its chance to go. The session holds the bytes being written:
+        // it stays until then.
+        if (s->writing.empty())
+            s->conn->close();
+        else
+            loop.post([s] { s->conn->close(); });
+        std::vector<std::shared_ptr<Exchange>> streams;
+        for (const auto& [stream, id] : s->streams)
+            if (const auto it = exchanges.find(id); it != exchanges.end())
+                streams.push_back(it->second);
+        s->streams.clear();
+        for (const auto& e : streams) {
+            e->h2.reset();
+            if (!e->gotBytes && !e->retried) {
+                e->retried = true;
+                e->stage = Exchange::Stage::Waiting;
+                start(e->id);
+            } else {
+                e->stage = Exchange::Stage::Waiting;  // (it holds no connection slot)
+                fail(e->id, code, code == EPROTO ? "HTTP/2 protocol error" : std::strerror(code), false);
+            }
+        }
+        next(s->key);
     }
 
     // ---------------------------------------------------------------- WebSockets ---
@@ -962,13 +1631,26 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         e->stage = Exchange::Stage::Done;
         clearTimers(e);
         const std::string key = keyOf(e->request);
-        if (e->conn) {
-            e->conn->close();
-            e->conn.reset();
+        if (e->h2) {
+            // A stream: reset, and the session goes on. It held no connection slot of its own.
+            const std::shared_ptr<H2Session> session = std::move(e->h2);
+            if (!session->dead && session->streams.erase(e->stream)) {
+                h2::putRstStream(session->out, e->stream, h2::Error::Cancel);
+                unblock(session, e->id);
+                flushSession(session);
+                sessionIdle(session);
+            }
+        } else {
+            if (e->conn) {
+                e->conn->close();
+                e->conn.reset();
+            }
+            // A request that waited for a connection, or whose start had not run yet, held no slot.
+            if (stage != Exchange::Stage::Waiting)
+                --active[key];
         }
-        // A request that waited for a connection, or whose start had not run yet, held no slot.
-        if (stage != Exchange::Stage::Waiting)
-            --active[key];
+        if (e->negotiating)
+            protocolKnown(key, e);
         auto& queue = waiting[key];
         for (auto q = queue.begin(); q != queue.end(); ++q)
             if (*q == id) {
@@ -999,6 +1681,12 @@ Client::~Client()
             c->close();
         }
     impl_->idle.clear();
+    for (auto& [key, list] : impl_->sessions)
+        for (auto& session : list) {
+            if (session->idleTimer)
+                impl_->loop.cancelTimer(session->idleTimer);
+            session->idleTimer = 0;
+        }
     // Open WebSockets: their connections close, with no callback.
     for (auto& [id, sock] : impl_->sockets) {
         if (sock->closeTimer)
@@ -1019,6 +1707,11 @@ Client::~Client()
         it->second->handlers = ClientHandlers{};
         impl_->fail(id, ECANCELED, "The client was destroyed", false);
     }
+    std::vector<std::shared_ptr<H2Session>> sessions;
+    for (auto& [key, list] : impl_->sessions)
+        sessions.insert(sessions.end(), list.begin(), list.end());
+    for (auto& session : sessions)
+        impl_->sessionLost(session, ECANCELED);
     if (impl_->resolver)
         impl_->resolver->shutdown();
 }
@@ -1043,6 +1736,13 @@ void Client::cancel(std::uint64_t id) { impl_->fail(id, ECANCELED, "The request 
 
 void Client::closeIdle()
 {
+    std::vector<std::shared_ptr<H2Session>> idleSessions;
+    for (auto& [key, list] : impl_->sessions)
+        for (auto& session : list)
+            if (session->streams.empty())
+                idleSessions.push_back(session);
+    for (auto& session : idleSessions)
+        impl_->closeSession(session);
     for (auto& [key, pool] : impl_->idle) {
         for (auto& c : pool) {
             if (c->idleTimer)

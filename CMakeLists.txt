@@ -45,6 +45,8 @@ set(HTTP_SOURCES
     src/memory_pool.cpp
     src/logger.cpp
     src/http_parser.cpp
+    src/hpack.cpp
+    src/h2_server.cpp
     src/http_context.cpp
     src/parameters.cpp
     src/tls_stream.cpp
@@ -175,7 +177,7 @@ elseif(HTTP_WITH_SSL)
 endif()
 
 if(HTTP_BUILD_FUZZ)
-    foreach(target http_parser ws_frames json)
+    foreach(target http_parser ws_frames json hpack h2_server)
         add_executable(fuzz_${target} fuzz/fuzz_${target}.cpp)
         target_link_libraries(fuzz_${target} PRIVATE http)
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -227,6 +229,13 @@ if(HTTP_BUILD_TESTS AND BUILD_TESTING)
     add_executable(http_test_websocket tests/test_websocket.cpp)
     target_link_libraries(http_test_websocket PRIVATE http)
     add_test(NAME http_websocket COMMAND http_test_websocket)
+    add_executable(http_test_hpack tests/test_hpack.cpp)
+    target_link_libraries(http_test_hpack PRIVATE http)
+    add_test(NAME http_hpack COMMAND http_test_hpack)
+    add_executable(http_test_http2 tests/test_http2.cpp)
+    target_link_libraries(http_test_http2 PRIVATE http)
+    add_test(NAME http_http2 COMMAND http_test_http2)
+    set_tests_properties(http_http2 PROPERTIES TIMEOUT 120)
 
     # Socket-level.
     add_executable(http_test_portable_server tests/test_portable_server.cpp)
@@ -322,6 +331,11 @@ if(HTTP_BUILD_TESTS AND BUILD_TESTING)
         target_include_directories(http_test_client_tls PRIVATE ${HTTP_LIBCORE_DIR}/libbase/tests)
         add_test(NAME http_client_tls COMMAND http_test_client_tls)
         set_tests_properties(http_client_tls PROPERTIES TIMEOUT 30)
+        add_executable(http_test_client_http2 tests/test_client_http2.cpp)
+        target_link_libraries(http_test_client_http2 PRIVATE http)
+        target_include_directories(http_test_client_http2 PRIVATE ${HTTP_LIBCORE_DIR}/libbase/tests)
+        add_test(NAME http_client_http2 COMMAND http_test_client_http2)
+        set_tests_properties(http_client_http2 PROPERTIES TIMEOUT 60)
         set_tests_properties(http_websocket_client_tls PROPERTIES TIMEOUT 60)
     endif()
     add_executable(http_test_server tests/test_server.cpp)
@@ -442,6 +456,20 @@ if(HTTP_BUILD_BENCHMARKS)
 endif()
 
 if(HTTP_BUILD_EXAMPLES)
+    # The small examples: a server for HTTP/1.1 and h2c, a TLS server for h2 and HTTP/1.1, and a client for both.
+    set(HTTP_SMALL_EXAMPLES minimal_server client)
+    if(HTTP_WITH_SSL)
+        list(APPEND HTTP_SMALL_EXAMPLES tls_server)
+    endif()
+    foreach(example ${HTTP_SMALL_EXAMPLES})
+        add_executable(http_example_${example} examples/${example}.cpp)
+        target_link_libraries(http_example_${example} PRIVATE http)
+        target_compile_options(http_example_${example} PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra>
+            ${HTTP_DEFAULT_OPTIMIZATION}
+        )
+    endforeach()
+
     add_executable(http_example examples/quickstart.cpp)
     target_link_libraries(http_example PRIVATE http)
     target_compile_options(http_example PRIVATE

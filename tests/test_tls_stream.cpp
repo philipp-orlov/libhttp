@@ -189,8 +189,20 @@ void exerciseServer(http::Server& server, SSL_CTX* clientContext)
             Client client(port, clientContext);
             SSL_set_min_proto_version(client.ssl.get(), version);
             SSL_set_max_proto_version(client.ssl.get(), version);
-            const unsigned char protocols[] = {2,   'h', '2', 8,   'h', 't',
-                                               't', 'p', '/', '1', '.', '1'};
+            {
+                // ServerConfig::http2 (on by default): h2 is preferred when the client offers it.
+                Client h2Client(port, clientContext);
+                SSL_set_min_proto_version(h2Client.ssl.get(), version);
+                SSL_set_max_proto_version(h2Client.ssl.get(), version);
+                const unsigned char both[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+                check(SSL_set_alpn_protos(h2Client.ssl.get(), both, sizeof(both)) == 0);
+                check(tlsConnect(h2Client.ssl.get()) == 1);
+                const unsigned char* chosen = nullptr;
+                unsigned int chosenLength = 0;
+                SSL_get0_alpn_selected(h2Client.ssl.get(), &chosen, &chosenLength);
+                check(std::string_view(reinterpret_cast<const char*>(chosen), chosenLength) == "h2");
+            }
+            const unsigned char protocols[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
             check(SSL_set_alpn_protos(client.ssl.get(), protocols, sizeof(protocols)) == 0);
             check(tlsConnect(client.ssl.get()) == 1);
             const unsigned char* selected = nullptr;
@@ -243,7 +255,7 @@ void exerciseServer(http::Server& server, SSL_CTX* clientContext)
         }
         {
             Client unsupported(port, clientContext);
-            const unsigned char protocols[] = {2, 'h', '2'};
+            const unsigned char protocols[] = {6, 's', 'p', 'd', 'y', '/', '3'};
             SSL_set_alpn_protos(unsupported.ssl.get(), protocols, sizeof(protocols));
             check(SSL_connect(unsupported.ssl.get()) != 1);
         }

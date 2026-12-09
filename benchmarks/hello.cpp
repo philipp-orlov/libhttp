@@ -6,7 +6,10 @@
 // uWebSockets' HelloWorld, for load-testing the request path with
 // bombardier/wrk.
 //
-//   http_bench_hello [threads] [port]
+//   http_bench_hello [threads] [port] [certificate key]
+//
+// With a certificate and key, TLS (h2 and http/1.1 by ALPN) listens on port + 1 as well. HTTP/2 without TLS (h2c by
+// prior knowledge) is on the plain port.
 //
 // GET /            -> 200 "Hello, World!" (text/plain)
 // GET /json        -> 200 {"message":"Hello, World!"}
@@ -40,6 +43,8 @@ try {
     config.port = argc > 2 ? static_cast<uint16_t>(std::atoi(argv[2])) : 8080;
     config.maxConnectionsPerLoop = 4000;
     config.reactorTimerCapacity = 4096;
+    if (argc > 4)
+        config.tls = http::TlsConfig{static_cast<uint16_t>(config.port + 1), argv[3], argv[4]};
 
     http::Server server(config);
     server.onGet("/", [](http::HttpContext& context) { context.text("Hello, World!", "text/plain"); })

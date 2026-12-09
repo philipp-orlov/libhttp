@@ -14,6 +14,10 @@
 
 namespace http {
 
+namespace internal {
+class H2ServerConnection;
+}
+
 struct CookieOptions
 {
     std::string name;
@@ -107,6 +111,7 @@ public:
 
 private:
     friend class Session;
+    friend class internal::H2ServerConnection;
     using Pairs = std::vector<std::pair<std::string, std::string>>;
 
     void ensureQueryParsed() const;

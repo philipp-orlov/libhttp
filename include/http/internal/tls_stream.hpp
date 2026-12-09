@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(HTTP_WITH_SSL) && !defined(HTTP_TLS_SCHANNEL)
@@ -33,7 +34,10 @@ TlsContext makeTlsContextFromPem(const std::string& certificatePem, const std::s
                                  const std::string& passphrase);
 /// A context for client connections: TLS 1.2 or later, the peer's certificate checked against `caFile` (a PEM bundle)
 /// or the system's roots when it is empty, or not checked at all with `verifyPeer` false.
-TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile);
+/// `http2`: "h2" is offered in ALPN before "http/1.1" (the OpenSSL build only).
+TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool http2 = false);
+/// A server context offers "h2" in ALPN before "http/1.1" (the OpenSSL build only; elsewhere this does nothing).
+void offerHttp2(const TlsContext& context);
 
 class TlsStream : public std::enable_shared_from_this<TlsStream>
 {
@@ -49,7 +53,10 @@ public:
                     size_t bodyLength);
     void close();
     bool isOpen() const { return connection_->isOpen(); }
+    void preferEdgeTriggered() { connection_->preferEdgeTriggered(); }
     const std::string& peerAddress() const { return connection_->peerAddress(); }
+    /// The protocol ALPN chose ("h2", "http/1.1"), or empty: once the handshake is done.
+    std::string_view selectedProtocol() const;
     /// Why the peer's certificate was refused, or empty: for the error of a client whose handshake failed.
     std::string verifyError() const;
 

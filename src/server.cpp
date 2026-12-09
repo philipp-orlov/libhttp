@@ -3,6 +3,7 @@
 
 #include "http/server.hpp"
 #include "net/log.hpp"
+#include "h2_server.hpp"
 #include "ws_out_queue.hpp"
 
 #include <cstring>
@@ -49,6 +50,27 @@ int wireStatus(int status)
     return status >= 100 && status <= 999 ? status : 500;
 }
 
+// "HTTP/1.1 200 OK\r\n": the status line of every status a response can go out with, assembled once.
+std::string_view statusLine(int status)
+{
+    struct Lines
+    {
+        std::string text;
+        uint16_t offset[901] = {};
+        Lines()
+        {
+            for (int code = 100; code <= 999; ++code) {
+                offset[code - 100] = static_cast<uint16_t>(text.size());
+                text += "HTTP/1.1 " + std::to_string(code) + ' ' + reasonPhrase(code) + "\r\n";
+            }
+            offset[900] = static_cast<uint16_t>(text.size());
+        }
+    };
+    static const Lines lines;
+    const int index = status - 100;
+    return std::string_view(lines.text).substr(lines.offset[index], lines.offset[index + 1] - lines.offset[index]);
+}
+
 size_t bodySize(const HttpResponse& response)
 {
     return response.pooledBody.empty() ? response.body.size() : response.pooledBody.size();
@@ -79,11 +101,8 @@ size_t frameLength(std::string_view frame, WsOpcode& opcode)
 // the corked output first (see sendWebSocketFrameRaw).
 constexpr size_t kDirectFrameBytes = 8 * 1024;
 
-// The idle timer is refreshed on every read and write; one that would land
-// within this much of the deadline already armed is left alone. Timeouts are
-// tens of seconds, so firing up to this much early costs nothing, and it
-// keeps the timer heap out of the per-request path.
-constexpr std::chrono::milliseconds kTimerSlack{1000};
+// HTTP/2: past this much output waiting for the socket, the connection reads no more frames until it has gone.
+constexpr size_t kH2BacklogBytes = 1024 * 1024;
 
 // Assembles a response head in a stack buffer and hands it to the output
 // string in one append, instead of a dozen small appends (each a call into
@@ -233,7 +252,7 @@ std::string allowedHeaderNames(std::string_view requested, const std::vector<std
 // in the buffer, one response, one send(). Only the input already in hand is
 // answered in a batch; the Session never waits for more to arrive.
 // ---------------------------------------------------------------------
-class Session
+class Session : private internal::H2ServerHost
 {
 public:
     Session(Server& server, IoLoop& loop, size_t loopIndex)
@@ -286,7 +305,9 @@ public:
         context_.reset();
         timeoutTimerId_ = 0;
         timerDue_ = {};
+        deadline_ = {};
 
+        isH2_ = false;
         isWebSocket_ = false;
         webSocketConnection_.reset();
         webSocketFrameBytesNeeded_ = 0;
@@ -501,7 +522,7 @@ private:
         if (isRaw_ && (rawPaused_ || rawEof_))
             return;
         reading_ = true;
-        if (isRaw_) {
+        if (isRaw_ || isH2_) {
             connection_->asyncRead(nullptr, 0, [this](IoResult result) { onReadComplete(result, ReadTarget::LoopBuffer); });
             return;
         }
@@ -554,6 +575,16 @@ private:
             return;
         }
         try {
+            if (isH2_) {
+                resetTimeout();
+                if (readBuffer_.empty()) {
+                    h2Input(std::string_view(reinterpret_cast<const char*>(result.data), result.bytes));
+                } else {
+                    readBuffer_.append(result.data, result.bytes);
+                    h2Input(readBuffer_.view());
+                }
+                return;
+            }
             if (!isWebSocket_ && !requestStarted_) {
                 // The first bytes of a request: it has requestTimeoutSeconds
                 // from now, however long the connection sat idle before.
@@ -613,6 +644,29 @@ private:
             if (closing_) {
                 processing_ = false;
                 return;
+            }
+            if (offset == 0 && !served_ && requestFresh_ && server_.config().http2 && !input.empty() &&
+                connection_->selectedProtocol() == "h2") {
+                // ALPN chose h2: whatever the client sends is HTTP/2, and a bad preface its error to report.
+                processing_ = false;
+                startHttp2(input);
+                return;
+            }
+            if (offset == 0 && !served_ && requestFresh_ && server_.config().http2 && !input.empty() &&
+                input.front() == h2::kPreface.front()) {
+                // A connection that starts with the HTTP/2 preface: prior knowledge on plain TCP, or h2 chosen in
+                // ALPN. Only the first bytes of a connection are looked at.
+                const size_t n = std::min(input.size(), h2::kPreface.size());
+                if (input.substr(0, n) == h2::kPreface.substr(0, n)) {
+                    processing_ = false;
+                    if (n < h2::kPreface.size()) {
+                        keepUnconsumed(input, 0);
+                        readMore();
+                    } else {
+                        startHttp2(input);
+                    }
+                    return;
+                }
             }
             if (requestFresh_ && !server_.rawRoutes_.empty()) {
                 const std::string_view rest = input.substr(offset);
@@ -678,6 +732,8 @@ private:
             }
             parser_.reset();
             requestFresh_ = true;
+            if (offset < input.size())
+                connection_->preferEdgeTriggered();  // the client pipelines (see TcpConnection)
             dispatchRequest();
             // A handler that answers later, an upgrade, a stream, a body
             // written uncorked, or a close: nothing further is parsed for now.
@@ -810,19 +866,27 @@ private:
             return;
         }
 
+        answerUnrouted(context_);
+        sendResponse();
+    }
+
+    // A request no route took: a static file, the answer to a preflight, 405 with Allow, or 404. Fills the
+    // response of `context`; the caller sends it.
+    void answerUnrouted(HttpContext& context)
+    {
+        const HttpRequest& request = context.request();
+        HttpResponse& response = context.response();
         // Explicit routes take priority; static files (e.g. an SPA mounted
         // at "/") are the fallback so a root-mounted static handler can't
         // shadow API routes registered elsewhere.
         for (auto& staticHandler : server_.staticHandlers_) {
-            if (staticHandler.tryHandle(context_)) {
-                sendResponse();
+            if (staticHandler.tryHandle(context))
                 return;
-            }
         }
 
         // The path is known but this method is not: answer OPTIONS ourselves
         // (a browser preflight must not see a 405) and otherwise 405 + Allow.
-        std::vector<HttpMethod> allowed = server_.router_.allowedMethods(request_.path);
+        std::vector<HttpMethod> allowed = server_.router_.allowedMethods(request.path);
         if (!allowed.empty()) {
             std::string allow;
             for (HttpMethod m : allowed) {
@@ -833,30 +897,29 @@ private:
             }
             allow += ", OPTIONS";
 
-            if (request_.method == HttpMethod::Options) {
-                context_.status(204);
-                response_.setHeader("Allow", allow);
+            if (request.method == HttpMethod::Options) {
+                context.status(204);
+                response.setHeader("Allow", allow);
                 if (!server_.config().corsAllowOrigin.empty()) {
-                    response_.setHeader("Access-Control-Allow-Methods", allow);
+                    response.setHeader("Access-Control-Allow-Methods", allow);
                     std::string_view requested =
-                        request_.headers.get("Access-Control-Request-Headers");
+                        request.headers.get("Access-Control-Request-Headers");
                     std::string granted =
                         allowedHeaderNames(requested, server_.config().corsAllowedHeaders);
-                    response_.setHeader("Access-Control-Allow-Headers",
-                                        granted.empty() ? "Content-Type" : std::move(granted));
-                    response_.setHeader("Access-Control-Max-Age", "86400");
+                    response.setHeader("Access-Control-Allow-Headers",
+                                       granted.empty() ? "Content-Type" : std::move(granted));
+                    response.setHeader("Access-Control-Max-Age", "86400");
                 }
             } else {
-                context_.status(405).text("Method Not Allowed");
-                response_.setHeader("Allow", allow);
+                context.status(405).text("Method Not Allowed");
+                response.setHeader("Allow", allow);
             }
         } else if (server_.notFound_) {
-            context_.status(404);
-            server_.notFound_(context_);
+            context.status(404);
+            server_.notFound_(context);
         } else {
-            context_.status(404).text("Not Found");
+            context.status(404).text("Not Found");
         }
-        sendResponse();
     }
 
     // Corks the response to the current request. Called either from inside
@@ -1058,6 +1121,10 @@ private:
         }
         resetTimeout();
         webSocketInFlightFrames_ = 0;
+        if (isH2_) {
+            h2Writable();
+            return;
+        }
         if (!writeData_.empty() || !outFrames_.empty()) {
             flush();
             return;
@@ -1709,7 +1776,153 @@ private:
         if (!closing_ && timeoutTimerId_) {
             loop_.refreshTimer(timeoutTimerId_, std::chrono::seconds(5));
             timerDue_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            deadline_ = timerDue_;
         }
+    }
+
+    // --- HTTP/2 path ---
+
+    // The connection began with the HTTP/2 preface: from here on its bytes are frames (see h2_server.hpp).
+    void startHttp2(std::string_view input)
+    {
+        isH2_ = true;
+        headerPhase_ = false;
+        requestStarted_ = false;
+        if (!h2_)
+            h2_ = std::make_unique<internal::H2ServerConnection>(static_cast<internal::H2ServerHost&>(*this),
+                                                                 server_.config(), server_.buffers_);
+        h2_->start(writeData_, peerAddress_, &loop_);
+        resetTimeout();
+        h2Input(input);
+    }
+
+    // Frames in `input` -- readBuffer_'s own contents or a fresh read -- then the output to the socket. On return
+    // readBuffer_ holds exactly the incomplete frame, or what was held back while the peer was not reading.
+    void h2Input(std::string_view input)
+    {
+        size_t consumed = 0;
+        processing_ = true;
+        h2Dispatched_ = 0;
+        const bool open = h2_->receive(input, consumed);
+        processing_ = false;
+        if (h2Dispatched_ > 1)
+            connection_->preferEdgeTriggered();  // several requests in one read: multiplexed (see TcpConnection)
+        keepUnconsumed(input, consumed);
+        if (closing_)
+            return;
+        if (!open || h2_->finished())
+            afterFlush_ = AfterFlush::Close;
+        flush();
+        if (closing_ || afterFlush_ == AfterFlush::Close)
+            return;
+        if (!h2Backlogged())
+            readMore();
+    }
+
+    // More output waits for the socket than a connection may hold: read nothing until it has gone, so a peer that
+    // sends without reading cannot make it grow.
+    bool h2Backlogged() const
+    {
+        return writeInFlight_ && writeData_.size() + pendingWrite_.size() > kH2BacklogBytes;
+    }
+
+    void h2Writable()
+    {
+        h2_->onWritable();
+        if (!writeData_.empty()) {
+            flush();
+            return;  // its completion comes back here
+        }
+        if (afterFlush_ == AfterFlush::Close || h2_->finished()) {
+            closeAndCleanup();
+            return;
+        }
+        if (processing_)
+            return;
+        if (!readBuffer_.empty())
+            h2Input(readBuffer_.view());  // frames held back while backlogged, or an incomplete one
+        else
+            readMore();
+    }
+
+    void h2Flush() override
+    {
+        if (processing_ || closing_)
+            return;
+        if (h2_->finished())
+            afterFlush_ = AfterFlush::Close;
+        flush();
+    }
+
+    void h2HandlerReleased() override
+    {
+        if (zombie_ && !handlerPending_ && h2_->pendingHandlers() == 0)
+            retire();
+    }
+
+    // A complete request on an HTTP/2 stream: routed as dispatchRequest() routes one of HTTP/1.1, minus the
+    // upgrades, which HTTP/2 does not have.
+    void h2Dispatch(internal::H2Stream& stream) override
+    {
+        ++h2Dispatched_;
+        HttpContext& context = stream.context;
+        HttpRequest& request = stream.request;
+        if (!server_.config().allowedHosts.empty() &&
+            !listedIgnoreCase(server_.config().allowedHosts, hostWithoutPort(request.headers.get("host")))) {
+            context.status(421).text("Misdirected Request");
+            h2_->respond(stream);
+            return;
+        }
+        std::vector<std::pair<std::string, std::string>>& params = stream.routeParams;
+        params.clear();
+        if (request.method == HttpMethod::Get) {
+            if (const StreamHandler* handler = server_.streamRoutes_.match(HttpMethod::Get, request.path, params)) {
+                h2BeginStream(stream, *handler);
+                return;
+            }
+        }
+        const Handler* handler = server_.router_.match(request.method, request.path, params);
+        if (!handler && server_.fallback_)
+            handler = &server_.fallback_;
+        if (handler) {
+            context.swapRouteParams(params);
+            h2_->callHandler(stream, *handler);
+            return;
+        }
+        answerUnrouted(context);
+        h2_->respond(stream);
+    }
+
+    void h2BeginStream(internal::H2Stream& stream, const StreamHandler& handler)
+    {
+        stream.context.swapRouteParams(stream.routeParams);
+        auto connection = std::make_shared<StreamingConnection>();
+        internal::H2Stream* const target = &stream;
+        const uint64_t generation = stream.generation;
+        connection->bindWriteFunction([target, generation](const void* data, size_t length) {
+            return target->generation == generation &&
+                   target->connection.streamWrite(*target,
+                                                  std::string_view(static_cast<const char*>(data), length));
+        });
+        connection->bindWriteStringFunction([target, generation](std::string& data) {
+            return target->generation == generation && target->connection.streamWriteString(*target, data);
+        });
+        connection->bindCloseFunction([target, generation]() {
+            if (target->generation == generation)
+                target->connection.streamClose(*target);
+        });
+        IoLoop* loop = &loop_;
+        connection->bindPostFunction([loop](std::function<void()> task) { return loop->tryPost(std::move(task)); });
+        stream.streaming = connection;
+        try {
+            handler(stream.context, connection);
+        } catch (...) {
+            if (stream.generation == generation)
+                h2_->streamClose(stream);
+            return;
+        }
+        if (stream.generation == generation)
+            h2_->beginStreaming(stream);
     }
 
     // --- shared ---
@@ -1751,13 +1964,66 @@ private:
     // looked up again, all in one pass over the handler's own headers.
     void serializeHead(const HttpResponse& response, bool keepAlive, bool withContentLength)
     {
-        HeadWriter head(writeData_);
         const int status = wireStatus(response.status);
-        head.put("HTTP/1.1 ");
-        head.putDecimal(static_cast<size_t>(status));
-        head.put(' ');
-        head.put(reasonPhrase(status));
-        head.put("\r\n");
+        {
+            // The ordinary case: none of the fields added here is among the handler's. The head is sized first and
+            // copied in one piece per part, with the fixed tail assembled once per server.
+            const std::string_view line = statusLine(status);
+            size_t size = line.size();
+            bool hasContentLength = false;
+            bool ordinary = true;
+            for (auto& h : response.headers.items()) {
+                switch (h.first.size()) {
+                    case 6: ordinary = ordinary && !equalsIgnoreCase(h.first, "Server"); break;
+                    case 10: ordinary = ordinary && !equalsIgnoreCase(h.first, "Connection"); break;
+                    case 14:
+                        hasContentLength = hasContentLength || equalsIgnoreCase(h.first, "Content-Length");
+                        break;
+                    case 27: ordinary = ordinary && !equalsIgnoreCase(h.first, "Access-Control-Allow-Origin"); break;
+                    default: break;
+                }
+                size += h.first.size() + h.second.size() + 4;
+            }
+            if (ordinary) {
+                char digits[20];
+                size_t count = 0;
+                const bool addLength = withContentLength && !hasContentLength;
+                if (addLength) {
+                    size_t value = bodySize(response);
+                    do {
+                        digits[count++] = static_cast<char>('0' + value % 10);
+                        value /= 10;
+                    } while (value);
+                    size += sizeof("Content-Length: ") - 1 + count + 2;
+                }
+                const std::string& tail = keepAlive ? server_.headTailKeepAlive_ : server_.headTailClose_;
+                size += tail.size();
+                const size_t at = writeData_.size();
+                writeData_.resize(at + size);
+                char* out = &writeData_[at];
+                const auto put = [&out](const char* data, size_t length) {
+                    std::memcpy(out, data, length);
+                    out += length;
+                };
+                put(line.data(), line.size());
+                for (auto& h : response.headers.items()) {
+                    put(h.first.data(), h.first.size());
+                    put(": ", 2);
+                    put(h.second.data(), h.second.size());
+                    put("\r\n", 2);
+                }
+                if (addLength) {
+                    put("Content-Length: ", sizeof("Content-Length: ") - 1);
+                    while (count)
+                        *out++ = digits[--count];
+                    put("\r\n", 2);
+                }
+                put(tail.data(), tail.size());
+                return;
+            }
+        }
+        HeadWriter head(writeData_);
+        head.put(statusLine(status));
 
         bool hasContentLength = false;
         bool hasConnection = false;
@@ -1785,11 +2051,6 @@ private:
             head.put("Content-Length: ");
             head.putDecimal(bodySize(response));
             head.put("\r\n");
-        }
-        if (!hasConnection && !hasServer && !hasAllowOrigin) {
-            // The ordinary case: the fixed tail, assembled once per server.
-            head.put(keepAlive ? server_.headTailKeepAlive_ : server_.headTailClose_);
-            return;
         }
         if (!hasConnection)
             head.put(keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
@@ -1821,7 +2082,11 @@ private:
             std::chrono::seconds((isWebSocket_ || isRaw_) && webSocketIdleSeconds_ > 0
                                      ? webSocketIdleSeconds_
                                      : server_.config().keepAliveTimeoutSeconds));
-        if (!isWebSocket_ && !isStreaming_ && !isRaw_ && (requestStarted_ || !served_)) {
+        // HTTP/2: a handler still at work has the request timeout, as on HTTP/1.1.
+        if (isH2_ && h2_->pendingHandlers())
+            delay = std::max(delay, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::seconds(server_.config().requestTimeoutSeconds)));
+        if (!isWebSocket_ && !isStreaming_ && !isRaw_ && !isH2_ && (requestStarted_ || !served_)) {
             delay = std::min(delay, std::chrono::duration_cast<std::chrono::milliseconds>(
                                         requestDeadline_ - now));
             if (headerPhase_ && server_.config().headerReadTimeoutSeconds > 0)
@@ -1832,12 +2097,11 @@ private:
         }
 
         const auto due = now + delay;
+        deadline_ = due;
         if (timeoutTimerId_ != 0) {
-            // Refreshed on every read and write, so almost always to within
-            // microseconds of where it already is.
-            // The slack is a fraction of the timeout, so a short one (a route's
-            // idle timeout of a second) is still pushed back by traffic.
-            if (due >= timerDue_ && due - timerDue_ < std::min(kTimerSlack, delay / 4))
+            // Called on every read and write. A later deadline stays here: the timer fires
+            // early and sets itself again (timeoutFired). Only an earlier one moves it.
+            if (due >= timerDue_)
                 return;
 
             if (loop_.refreshTimer(timeoutTimerId_, delay)) {
@@ -1845,8 +2109,27 @@ private:
                 return;
             }
         }
-        timeoutTimerId_ = loop_.addTimer(delay, [this]() { closeAndCleanup(); });
+        timeoutTimerId_ = loop_.addTimer(delay, [this]() { timeoutFired(); });
         timerDue_ = due;
+    }
+
+    // The timer is due: the connection times out, unless traffic since has put the deadline later.
+    void timeoutFired()
+    {
+        timeoutTimerId_ = 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (deadline_ > now) {
+            const auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - now) +
+                               std::chrono::milliseconds(1);
+            try {
+                timeoutTimerId_ = loop_.addTimer(delay, [this]() { timeoutFired(); });
+                timerDue_ = deadline_;
+                return;
+            } catch (const std::exception&) {
+                // No timer is free: the connection closes now rather than never.
+            }
+        }
+        closeAndCleanup();
     }
 
     void closeAndCleanup()
@@ -1906,6 +2189,8 @@ private:
             }
         }
 
+        if (isH2_)
+            h2_->shutdown();  // streaming responses hear onClose; handlers still at work keep their streams
         if (!connection_)
             return;
 
@@ -1915,7 +2200,7 @@ private:
         webSocketConnection_.reset();
         streamConnection_.reset();
         rawConnection_.reset();
-        if (handlerPending_) {
+        if (handlerPending_ || (isH2_ && h2_->pendingHandlers())) {
             // A handler still holds the request, its body and the context:
             // the Session stays out of the pool until it calls `done`, however
             // long that takes -- handing the Session to another connection
@@ -1991,6 +2276,8 @@ private:
         kept += readBuffer_.capacity() + request_.body.capacity();
         kept += response_.headers.trimSpare(server_.config().maxRetainedSessionBytes);
         kept += context_.trimSpare(server_.config().maxRetainedSessionBytes);
+        if (h2_)
+            kept += h2_->trim(limit);
         return kept;
     }
 
@@ -2021,7 +2308,8 @@ private:
     AfterFlush afterFlush_ = AfterFlush::None;
     const WebSocketHandler* upgradeHandler_ = nullptr;
     uint64_t timeoutTimerId_ = 0;
-    std::chrono::steady_clock::time_point timerDue_{};
+    std::chrono::steady_clock::time_point timerDue_{};  ///< where the timer is set
+    std::chrono::steady_clock::time_point deadline_{};  ///< when the connection times out: timerDue_ or later
     std::chrono::steady_clock::time_point requestDeadline_;
     bool requestStarted_ = false;  // bytes of a request have arrived and it is not yet answered
     bool served_ = false;          // a response has been corked on this connection
@@ -2060,6 +2348,11 @@ private:
     bool rawCloseAfterFlush_ = false;
     bool rawInWrite_ = false;
     bool rawDrainPosted_ = false;
+
+    bool isH2_ = false;
+    // Made at the Session's first HTTP/2 connection and kept with it, streams and all.
+    std::unique_ptr<internal::H2ServerConnection> h2_;
+    size_t h2Dispatched_ = 0;  ///< requests the current h2Input handed out
 
     bool isStreaming_ = false;
     std::shared_ptr<StreamingConnection> streamConnection_;
@@ -2102,6 +2395,8 @@ Server::Server(ServerConfig config) : config_(std::move(config))
                             ? internal::makeTlsContextFromPem(config_.tls->certificatePem, config_.tls->privateKeyPem,
                                                               config_.tls->passphrase)
                             : internal::makeTlsContext(config_.tls->certificateFile, config_.tls->privateKeyFile);
+        if (config_.http2)
+            internal::offerHttp2(tls_->context);
     }
     if (!config_.maxConnectionsPerLoop || !config_.workerQueueCapacity ||
         !config_.reactorTaskCapacity ||
@@ -2110,6 +2405,7 @@ Server::Server(ServerConfig config) : config_(std::move(config))
         config_.maxBodyBytes > BufferPool::kSizeClasses[BufferPool::kNumClasses - 1] ||
         config_.maxWebSocketMessageBytes > 16 * 1024 * 1024 ||
         config_.maxWebSocketQueuedBytes < 10 || config_.headerReadTimeoutSeconds < 0 ||
+        config_.http2MaxConcurrentStreams == 0 ||
         !isHeaderValue(config_.serverHeader) || !isHeaderValue(config_.corsAllowOrigin)) {
         throw std::invalid_argument("invalid server resource limits");
     }

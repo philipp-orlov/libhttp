@@ -61,12 +61,16 @@ int noPassword(char*, int, int, void*)
     return 0;
 }
 
+// The server's preference: h2 first when the context offers it (offerHttp2), then http/1.1.
+const unsigned char kHttp2AndHttp11[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+
 int selectProtocol(SSL*, const unsigned char** output, unsigned char* outputLength,
-                   const unsigned char* input, unsigned int inputLength, void*)
+                   const unsigned char* input, unsigned int inputLength, void* http2)
 {
-    static const unsigned char protocols[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    const unsigned char* protocols = http2 ? kHttp2AndHttp11 : kHttp2AndHttp11 + 3;
+    const unsigned int length = http2 ? sizeof kHttp2AndHttp11 : sizeof kHttp2AndHttp11 - 3;
     unsigned char* selected = nullptr;
-    if (SSL_select_next_proto(&selected, outputLength, protocols, sizeof(protocols), input,
+    if (SSL_select_next_proto(&selected, outputLength, protocols, length, input,
                               inputLength) != OPENSSL_NPN_NEGOTIATED)
         return SSL_TLSEXT_ERR_ALERT_FATAL;
 
@@ -138,7 +142,23 @@ static void finishServerContext(SSL_CTX* context)
     SSL_CTX_set_alpn_select_cb(context, selectProtocol, nullptr);
 }
 
-TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile)
+void offerHttp2(const TlsContext& context)
+{
+    static int enabled = 1;
+    SSL_CTX_set_alpn_select_cb(context.get(), selectProtocol, &enabled);
+}
+
+std::string_view TlsStream::selectedProtocol() const
+{
+    if (!ssl_)
+        return {};
+    const unsigned char* protocol = nullptr;
+    unsigned int length = 0;
+    SSL_get0_alpn_selected(ssl_.get(), &protocol, &length);
+    return std::string_view(reinterpret_cast<const char*>(protocol), length);
+}
+
+TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool http2)
 {
     TlsContext context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
     if (!context)
@@ -149,8 +169,10 @@ TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile)
     SSL_CTX_set_options(context.get(), SSL_OP_IGNORE_UNEXPECTED_EOF);
 #endif
     SSL_CTX_set_mode(context.get(), SSL_MODE_RELEASE_BUFFERS);
-    static const unsigned char kAlpn[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
-    SSL_CTX_set_alpn_protos(context.get(), kAlpn, sizeof kAlpn);
+    if (http2)
+        SSL_CTX_set_alpn_protos(context.get(), kHttp2AndHttp11, sizeof kHttp2AndHttp11);
+    else
+        SSL_CTX_set_alpn_protos(context.get(), kHttp2AndHttp11 + 3, sizeof kHttp2AndHttp11 - 3);
     if (verifyPeer) {
         SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
         const int loaded = caFile.empty() ? SSL_CTX_set_default_verify_paths(context.get())
@@ -516,7 +538,14 @@ TlsContext makeTlsContextFromPem(const std::string&, const std::string&, const s
     throw std::runtime_error("TLS support not compiled in (built with HTTP_WITH_SSL=OFF)");
 }
 
-TlsContext makeClientTlsContext(bool, const std::string&)
+void offerHttp2(const TlsContext&) {}
+
+std::string_view TlsStream::selectedProtocol() const
+{
+    return {};
+}
+
+TlsContext makeClientTlsContext(bool, const std::string&, bool)
 {
     throw std::runtime_error("TLS support not compiled in (built with HTTP_WITH_SSL=OFF)");
 }

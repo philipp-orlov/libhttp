@@ -648,7 +648,15 @@ TlsContext makeTlsContext(const std::string& certificate, const std::string& pri
     return makeTlsContextFromPem(read(certificate), read(privateKey), std::string());
 }
 
-TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile)
+// The SChannel build negotiates http/1.1 only: HTTP/2 there is h2c, by prior knowledge.
+void offerHttp2(const TlsContext&) {}
+
+std::string_view TlsStream::selectedProtocol() const
+{
+    return {};
+}
+
+TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool)
 {
     auto context = std::make_shared<SchannelContext>();
     context->verifyPeer = verifyPeer;

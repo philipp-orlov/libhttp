@@ -3,14 +3,16 @@
 
 // The allocation policy, enforced: once warmed up, the server side (reactor,
 // worker and the handlers below, which are written to allocate nothing of
-// their own) makes no heap allocation per request, per WebSocket message or
-// per stream chunk; and a Session that served huge responses keeps no more
+// their own) makes no heap allocation per request (HTTP/1.1 or HTTP/2), per
+// WebSocket message or per stream chunk; and a Session that served huge responses keeps no more
 // than a small, fixed amount of memory once its connection is gone.
 //
 // The client side runs on threads marked as such; only the other threads'
 // operator new calls are counted.
 
 #include "http/http_context.hpp"
+#include "http/internal/h2_frame.hpp"
+#include "http/internal/hpack.hpp"
 #include "http/server.hpp"
 #include "http/websocket.hpp"
 
@@ -203,6 +205,104 @@ void expectStatus(int socket, std::string& body, int expected = 200)
     if (readResponse(socket, body) != expected)
         fail("unexpected status");
 }
+
+// HTTP/2 by prior knowledge, for the measurements: a batch of requests on new streams of one connection, read
+// until each has ended. The windows it grants the server are as large as they go, and given back as data arrives.
+class H2Client
+{
+public:
+    explicit H2Client(int socket) : socket_(socket)
+    {
+        namespace h2 = http::h2;
+        std::string out(h2::kPreface);
+        h2::putFrameHeader(out, 6, h2::FrameType::Settings, 0, 0);
+        h2::putSetting(out, h2::Setting::InitialWindowSize, h2::kMaxWindow);
+        h2::putWindowUpdate(out, 0, h2::kMaxWindow - h2::kDefaultWindow);
+        sendAll(socket_, out);
+    }
+
+    /// `count` requests at once; the status and body of the last.
+    int exchange(std::string_view method, std::string_view path, std::string_view body, std::string& responseBody,
+                 int count = 1)
+    {
+        namespace h2 = http::h2;
+        std::string out;
+        const uint32_t first = next_;
+        for (int i = 0; i < count; ++i) {
+            std::string block;
+            encoder_.header(block, ":method", method);
+            encoder_.header(block, ":scheme", "http");
+            encoder_.header(block, ":path", path);
+            encoder_.header(block, ":authority", "x");
+            encoder_.header(block, "user-agent", "test");
+            h2::putFrameHeader(out, static_cast<uint32_t>(block.size()), h2::FrameType::Headers,
+                               h2::kEndHeaders | (body.empty() ? h2::kEndStream : 0), next_);
+            out += block;
+            for (size_t at = 0; at < body.size(); at += h2::kDefaultMaxFrameSize) {
+                const size_t n = std::min<size_t>(h2::kDefaultMaxFrameSize, body.size() - at);
+                h2::putFrameHeader(out, static_cast<uint32_t>(n), h2::FrameType::Data,
+                                   at + n == body.size() ? h2::kEndStream : 0, next_);
+                out.append(body.data() + at, n);
+            }
+            next_ += 2;
+        }
+        sendAll(socket_, out);
+        int ended = 0;
+        int status = 0;
+        uint32_t received = 0;
+        responseBody.clear();
+        while (ended < count) {
+            char header[h2::kFrameHeaderSize];
+            receiveExactly(socket_, header, sizeof header);
+            const h2::FrameHeader frame = h2::parseFrameHeader(reinterpret_cast<unsigned char*>(header));
+            payload_.resize(frame.length);
+            receiveExactly(socket_, &payload_[0], frame.length);
+            const bool last = frame.stream == next_ - 2;
+            switch (frame.type) {
+                case h2::FrameType::Settings:
+                    if (!(frame.flags & h2::kAck)) {
+                        std::string ack;
+                        h2::putFrameHeader(ack, 0, h2::FrameType::Settings, h2::kAck, 0);
+                        sendAll(socket_, ack);
+                    }
+                    break;
+                case h2::FrameType::Headers: {
+                    std::string storage;
+                    std::vector<http::hpack::Field> fields;
+                    decoder_.decode(reinterpret_cast<const uint8_t*>(payload_.data()), payload_.size(), storage,
+                                    fields, 1 << 20);
+                    if (last && !fields.empty())
+                        status = std::atoi(storage.c_str() + fields[0].valueOffset);
+                    break;
+                }
+                case h2::FrameType::Data:
+                    received += frame.length;
+                    if (last)
+                        responseBody += payload_;
+                    break;
+                case h2::FrameType::Goaway:
+                case h2::FrameType::RstStream: fail("HTTP/2 stream refused");
+                default: break;
+            }
+            if ((frame.type == h2::FrameType::Data || frame.type == h2::FrameType::Headers) &&
+                (frame.flags & h2::kEndStream) && frame.stream >= first)
+                ++ended;
+        }
+        if (received) {
+            std::string update;
+            h2::putWindowUpdate(update, 0, received);
+            sendAll(socket_, update);
+        }
+        return status;
+    }
+
+private:
+    int socket_;
+    uint32_t next_ = 1;
+    std::string payload_;
+    http::hpack::Encoder encoder_;
+    http::hpack::Decoder decoder_;
+};
 
 // MSVC's std::function does not fit the worker pool's inline task slot, so http::ThreadPool boxes each task: one
 // allocation (see src/thread_pool.cpp). libstdc++ and libc++: none.
@@ -409,6 +509,36 @@ void runBudget()
             fail("pooled body");
     }, kPerWorkerTask);
     ::close(client);
+
+    // The same over HTTP/2 (h2c, prior knowledge): the streams, their requests, responses and contexts are pooled
+    // with the connection.
+    const int h2socket = connectTo(config.port, kSource);
+    H2Client h2client(h2socket);
+    measure("HTTP/2 GET", [&] {
+        if (h2client.exchange("GET", "/ping", {}, body) != 200 || body != "pong")
+            fail("HTTP/2 GET");
+    });
+    measure("HTTP/2 GET, 3 query + 1 route parameter, LAN peer", [&] {
+        if (h2client.exchange("GET",
+                              "/api/camera/7/frames?fps=30&quality=0.5&detect=plate%2Cvehicle%2Cface%2Cperson",
+                              {}, body) != 200)
+            fail("HTTP/2 parameters");
+    });
+    measure("HTTP/2 16 multiplexed GETs (per batch)", [&] {
+        if (h2client.exchange("GET", "/ping", {}, body, 16) != 200 || body != "pong")
+            fail("HTTP/2 multiplexed");
+    });
+    const std::string upload(1048576, 'x');
+    measure("HTTP/2 POST 1 MiB, Json answer built on a worker", [&] {
+        if (h2client.exchange("POST", "/work", upload, body) != 200 || body.find("ABC1234") == std::string::npos)
+            fail("HTTP/2 worker answer");
+    }, kPerWorkerTask);
+    measure("HTTP/2 GET, 2 MiB pooled body from a worker", [&] {
+        if (h2client.exchange("GET", "/pooled", {}, body) != 200 || body.size() != kPooledBytes ||
+            body.front() != 'J' || body.back() != 'J')
+            fail("HTTP/2 pooled body");
+    }, kPerWorkerTask);
+    ::close(h2socket);
 
     const int ws = connectTo(config.port, kSource);
     sendAll(ws,

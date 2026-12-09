@@ -6,12 +6,14 @@
 // and the connection stays usable; a WebSocket upgrade pipelined behind an
 // ordinary request, with a frame sent on the heels of the handshake, is
 // answered after that request; and several frames in one segment come back
-// in order.
+// in order. A request sent while the one before it is still with its
+// handler waits unread, and the loop does not spin on it meanwhile.
 
 #include "http/server.hpp"
 #include "http/websocket.hpp"
 
 #include <arpa/inet.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -24,6 +26,15 @@
 #include <thread>
 
 namespace {
+// CPU time of the whole process so far, in milliseconds.
+long cpuMilliseconds()
+{
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    return (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000L +
+           (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000L;
+}
+
 int connectTo(uint16_t port)
 {
     for (int attempt = 0; attempt < 1000; ++attempt) {
@@ -168,6 +179,15 @@ int main()
             });
         });
     });
+    server.onGet("/hold", [&](http::HttpContext& context, std::function<void()> done) {
+        server.pool().enqueue([&context, done] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            context.loop().post([&context, done] {
+                context.text("held");
+                done();
+            });
+        });
+    });
     server.onWebSocket("/ws", [](std::shared_ptr<http::WebSocketConnection> connection) {
         connection->onMessage([connection](std::string_view data, bool binary) {
             connection->send(std::string("echo:") + std::string(data), binary);
@@ -249,6 +269,26 @@ int main()
             return 10;
 
         ::close(client);
+
+        // A request that arrives while the one before it is with its handler:
+        // nobody reads it for 400 ms, and the loop sleeps meanwhile instead of
+        // being told about it again and again.
+        client = connectTo(config.port);
+        buffer.clear();
+        sendAll(client, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        sendAll(client, "GET /n/4 HTTP/1.1\r\nHost: x\r\n\r\n");
+        const long cpuBefore = cpuMilliseconds();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const long cpuSpent = cpuMilliseconds() - cpuBefore;
+        if (cpuSpent > 100) {
+            std::fprintf(stderr, "the loop spun on unread input: %ld ms of CPU in 300 ms\n", cpuSpent);
+            return 12;
+        }
+        if (!takeResponse(client, buffer, body, head) || body != "held" ||
+            !takeResponse(client, buffer, body, head) || body != "n=4")
+            return 13;
+        ::close(client);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         result = 11;
@@ -257,7 +297,8 @@ int main()
     release.set_value();
     serving.get();
     if (result == 0)
-        std::puts("pipelining: ordered corked responses, large body, pipelined upgrade, frame bursts passed");
+        std::puts("pipelining: ordered corked responses, large body, pipelined upgrade, frame bursts, unread input "
+                  "while a handler works passed");
 
     return result;
 }
