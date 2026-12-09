@@ -1,9 +1,29 @@
 # libhttp
 
-A small, embeddable HTTP/1.1 and WebSocket server for C++17. A reactor per
-thread -- `epoll` on Linux, IOCP on Windows, kqueue on macOS -- behind a fluent router, with TLS,
-static files, typed query parameters and a worker pool for the work that must
-not run on an I/O thread.
+The fastest HTTP/2 server we have measured, and an HTTP/1.1 server as fast as uWebSockets, in one small library for
+C++17. HTTP/1.1, HTTP/2 and WebSockets share one fluent router, with TLS, static files, typed query parameters, an
+HTTP/1.1 and HTTP/2 client, and a worker pool for the work that must not run on an I/O thread. A reactor per thread
+uses `epoll` on Linux, IOCP on Windows and kqueue on macOS. No third-party dependency is necessary.
+
+One server thread, 64 connections, h2load, the same "Hello, World!" answer from each server (requests per second):
+
+| Load                               |     libhttp |         h2o |     nghttpd | uWebSockets |
+|------------------------------------|------------:|------------:|------------:|------------:|
+| HTTP/2 h2c, 16 streams each        | **1.90M**   |        817k |        878k |  no HTTP/2  |
+| HTTP/2 over TLS, 16 streams each   | **1.54M**   |        826k |        799k |  no HTTP/2  |
+| HTTP/1.1, 16 pipelined each        | **2.39M**   |        253k |   no HTTP/1 |       2.20M |
+| HTTP/1.1, one request at a time    |    193k     |        147k |   no HTTP/1 |        196k |
+
+- **HTTP/2:** one core of libhttp answers 2.2 to 2.3 times as many requests as h2o or nghttpd over h2c, and 1.9 times
+  as many over TLS. With 5 threads it answers 5.94M (h2c) and 5.18M (TLS), against 3.82M and 3.62M for the next best.
+- **HTTP/1.1:** 9% ahead of uWebSockets with pipelining, and the same within the noise without it.
+- **Zero allocations per request** in steady state, over HTTP/1.1 and HTTP/2. A test fails if a request calls
+  `operator new`.
+- **Hardened HTTP/2:** h2spec passes 146 of 146 over TLS. Budgets stop rapid reset (CVE-2023-44487), CONTINUATION
+  floods, HPACK bombs, and SETTINGS and PING floods. The HPACK decoder and the frame parser are fuzzed.
+
+The machine is a 20-core ARM (Cortex-X925). `benchmarks/benchmarks.md` has all the rows, the 5-thread results and the
+procedure, so you can measure on your own machine.
 
 ```cpp
 #include "http/server.hpp"
@@ -30,7 +50,7 @@ int main()
               });
           });
 
-    server.run();
+    server.run();  // HTTP/1.1 and HTTP/2 (h2c) on port 8080; add config.tls for h2 by ALPN
 }
 ```
 
@@ -52,8 +72,10 @@ int main()
   `FloatParameter`, `StringParameter` (with a choice list), `SizeArrayParameter`
   and so on with ranges and defaults; `bindQuery` parses, validates and answers
   `400` with a readable message before your handler runs.
-- **HTTP/2** in the server and the client: h2 by ALPN, h2c by prior knowledge, its own HPACK, flood budgets, and
-  no allocation per request. See HTTP/2 below.
+- **HTTP/2 with nothing to change.** Your routes and handlers serve HTTP/2 as they are. h2 by ALPN on TLS, h2c by
+  prior knowledge on the plain port, its own HPACK and framing (no nghttp2), flood budgets, and no allocation per
+  request. Many requests run at the same time on one connection, and a slow handler does not hold up the others.
+  The client speaks it too. See HTTP/2 below.
 - **WebSockets** with per-message and per-connection byte and frame caps,
   optional **TLS** (OpenSSL, or SChannel on Windows; opt-in) alongside or
   instead of plain HTTP,
@@ -71,10 +93,11 @@ int main()
   request rate for months does not take a fresh block from the heap per
   request or per message -- the steady-state request path allocates nothing.
 - **Fast.** One `recv` and one `send` per request and no `epoll_ctl` on the
-  request path; pipelined requests are answered in one write. On a single
-  core it serves within a few percent of uWebSockets, and it scales to over
-  ten million small requests per second on one 24-core socket -- see
-  Performance below.
+  request path; pipelined requests and HTTP/2 streams are answered in one write.
+  On one core it answers more than twice as many HTTP/2 requests as h2o or
+  nghttpd, it is level with uWebSockets on HTTP/1.1 and 9% ahead when
+  pipelined, and it scales to over ten million small requests per second on
+  one 24-core socket -- see Performance below.
 - **Static by default.** C++17, Linux, Windows and macOS, no third-party dependency
   in the default build (OpenSSL is opt-in, for TLS only -- see Building
   below; the WebSocket handshake digest is a self-contained SHA-1 and never
@@ -430,9 +453,10 @@ more:
   copied to the connection. A WebSocket frame is unmasked in place and handed
   to the handler as a view; a large one is sent straight from that buffer
   with one `sendmsg`, copied only if the socket did not take all of it.
-- **Coarse timers.** The idle timer is refreshed on every read and write but
-  touches the timer heap only when it would move by more than a second. A loop
-  with no timer due sleeps until the next one, with no periodic wakeup.
+- **Lazy timers.** Each read and write only records the connection's new
+  deadline. The timer heap changes only when a deadline comes earlier; a timer
+  that fires before the recorded deadline sets itself again. A loop with no
+  timer due sleeps until the next one, with no periodic wakeup.
 - **Large bodies.** A response body over 64 KiB is written from where it is
   (the handler's string or pooled block) rather than copied into the output,
   in one `sendmsg` together with the head; a request body is read straight
