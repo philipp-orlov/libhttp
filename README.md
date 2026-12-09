@@ -7,12 +7,12 @@ uses `epoll` on Linux, IOCP on Windows and kqueue on macOS. No third-party depen
 
 One server thread, 64 connections, h2load, the same "Hello, World!" answer from each server (requests per second):
 
-| Load                               |     libhttp |         h2o |     nghttpd | uWebSockets |
-|------------------------------------|------------:|------------:|------------:|------------:|
-| HTTP/2 h2c, 16 streams each        | **1.90M**   |        817k |        878k |  no HTTP/2  |
-| HTTP/2 over TLS, 16 streams each   | **1.54M**   |        826k |        799k |  no HTTP/2  |
-| HTTP/1.1, 16 pipelined each        | **2.39M**   |        253k |   no HTTP/1 |       2.20M |
-| HTTP/1.1, one request at a time    |    193k     |        147k |   no HTTP/1 |        196k |
+| Load                               |     libhttp |         h2o |     nghttpd | uWebSockets | libhttp vs uWebSockets |
+|------------------------------------|------------:|------------:|------------:|------------:|-----------------------:|
+| HTTP/2 h2c, 16 streams each        | **1.90M**   |        817k |        878k |  no HTTP/2  |                     -- |
+| HTTP/2 over TLS, 16 streams each   | **1.54M**   |        826k |        799k |  no HTTP/2  |                     -- |
+| HTTP/1.1, 16 pipelined each        | **2.39M**   |        253k |   no HTTP/1 |       2.20M |              **+8.6%** |
+| HTTP/1.1, one request at a time    |    193k     |        147k |   no HTTP/1 |        196k |  -1.5% (within noise)  |
 
 - **HTTP/2:** one core of libhttp answers 2.2 to 2.3 times as many requests as h2o or nghttpd over h2c, and 1.9 times
   as many over TLS. With 5 threads it answers 5.94M (h2c) and 5.18M (TLS), against 3.82M and 3.62M for the next best.
@@ -477,20 +477,20 @@ around 60% CPU waiting for it. Clients: bombardier 1.2.6 (keep-alive, no
 pipelining), wrk 4.2 with `benchmarks/pipeline.lua` (16 requests per write),
 and uWebSockets' own `benchmarks/load_test` for WebSocket echo.
 
-| Load                                              | libhttp before | libhttp now | uWebSockets |
-|---------------------------------------------------|---------------:|------------:|------------:|
-| 1 thread, 64 conns, bombardier                    |    42k req/s   |   92k req/s |   96k req/s |
-| 1 thread, 64 conns, wrk pipelined x16             |    56k req/s   |  749k req/s |  877k req/s |
-| 12 threads, 256 conns, bombardier                 |   397k req/s   |  671k req/s |  668k req/s |
-| 12 threads, 1024 conns, bombardier                |       --       |  714k req/s |  677k req/s |
-| 12 threads, 256 conns, wrk pipelined x16          |   712k req/s   | 9.16M req/s | 9.27M req/s |
-| 24 threads, 512 conns, wrk pipelined x16          |       --       | 11.6M req/s | 11.9M req/s |
-| WebSocket echo, 1 thread, 64 conns, 20 B          |       --       |   92k msg/s |  100k msg/s |
-| WebSocket echo, 1 thread, 64 conns, 1 KiB         |       --       |   91k msg/s |   90k msg/s |
-| WebSocket echo, 1 thread, 512 conns, 16 KiB       |       --       |   49k msg/s |   47k msg/s |
+| Load                                              |     libhttp | uWebSockets | libhttp vs uWebSockets |
+|---------------------------------------------------|------------:|------------:|-----------------------:|
+| 1 thread, 64 conns, bombardier                    |   92k req/s |   96k req/s |                  -4.2% |
+| 1 thread, 64 conns, wrk pipelined x16             |  749k req/s |  877k req/s |                 -14.6% |
+| 12 threads, 256 conns, bombardier                 |  671k req/s |  668k req/s |                  +0.4% |
+| 12 threads, 1024 conns, bombardier                |  714k req/s |  677k req/s |                  +5.5% |
+| 12 threads, 256 conns, wrk pipelined x16          | 9.16M req/s | 9.27M req/s |                  -1.2% |
+| 24 threads, 512 conns, wrk pipelined x16          | 11.6M req/s | 11.9M req/s |                  -2.5% |
+| WebSocket echo, 1 thread, 64 conns, 20 B          |   92k msg/s |  100k msg/s |                  -8.0% |
+| WebSocket echo, 1 thread, 64 conns, 1 KiB         |   91k msg/s |   90k msg/s |                  +1.1% |
+| WebSocket echo, 1 thread, 512 conns, 16 KiB       |   49k msg/s |   47k msg/s |                  +4.3% |
 
-"Before" is the level-triggered reactor with a write per response head and
-body, a `getpeername` per request and a session allocated per connection. The
+These numbers are from before the HTTP/1.1 work that the table at the top of this file shows: there, on the ARM
+machine, libhttp is 8.6% ahead of uWebSockets with pipelining and 1.5% behind (within the noise) without it. The
 single-thread rows are the cleanest measure of per-request cost: the server
 core is saturated, and around 90% of it is spent inside `recv`, `send` and
 `epoll_wait`, which is why the remaining gap to uWebSockets is a few percent
