@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// EXT-04: the request deadline belongs to one request, not to the connection.
+// EXT-04: the request deadline belongs to one request, not to the connection. Also: the Connection field of a
+// keep-alive answer, by HTTP version.
 
 #include "http/http_context.hpp"
 #include "http/server.hpp"
@@ -71,6 +72,22 @@ int main()
         ++responses;
     expect(responses == 1, 4, "exactly one response before a Connection: close in a later line");
     ::close(closing);
+
+    // HTTP/1.1 stays open without a Connection field in the answer; HTTP/1.0 keep-alive needs one, and still gets
+    // its answer on the same connection after that.
+    const int versions = connectTo(config.port, 5);
+    sendAll(versions, request);
+    const std::string answer11 = readUntil(versions, "pong");
+    expect(answer11.find("pong") != std::string::npos && answer11.find("Connection:") == std::string::npos, 5,
+           "an HTTP/1.1 keep-alive answer without a Connection field");
+    sendAll(versions, "GET /ping HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+    const std::string answer10 = readUntil(versions, "pong");
+    expect(answer10.find("Connection: keep-alive\r\n") != std::string::npos, 6,
+           "an HTTP/1.0 keep-alive answer with Connection: keep-alive");
+    sendAll(versions, request);
+    expect(readUntil(versions, "pong").find("pong") != std::string::npos, 7,
+           "the connection still open after both");
+    ::close(versions);
 
     server.stop();
     serving.get();

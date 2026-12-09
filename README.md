@@ -1,7 +1,7 @@
 # libhttp
 
-The fastest HTTP/2 server we have measured, and an HTTP/1.1 server that is 9 to 11% faster than uWebSockets on
-pipelined requests, in one small library for C++17. HTTP/1.1, HTTP/2 and WebSockets share one fluent router, with TLS, static files, typed query parameters, an
+The fastest HTTP/2 server we have measured, and an HTTP/1.1 server that is 12% faster than uWebSockets on
+pipelined requests and within 1.5% of it otherwise, in one small library for C++17. HTTP/1.1, HTTP/2 and WebSockets share one fluent router, with TLS, static files, typed query parameters, an
 HTTP/1.1 and HTTP/2 client, and a worker pool for the work that must not run on an I/O thread. A reactor per thread
 uses `epoll` on Linux, IOCP on Windows and kqueue on macOS. No third-party dependency is necessary.
 
@@ -11,13 +11,15 @@ One server thread, 64 connections, h2load, the same "Hello, World!" answer from 
 |------------------------------------|------------:|------------:|------------:|------------:|-----------------------:|
 | HTTP/2 h2c, 16 streams each        | **1.90M**   |        817k |        878k |  no HTTP/2  |                     -- |
 | HTTP/2 over TLS, 16 streams each   | **1.54M**   |        826k |        799k |  no HTTP/2  |                     -- |
-| HTTP/1.1, 16 pipelined each        | **2.39M**   |        253k |   no HTTP/1 |       2.20M |              **+8.6%** |
-| HTTP/1.1, one request at a time    |    193k     |        147k |   no HTTP/1 |        196k |  -1.5% (noise: ±5%)    |
+| HTTP/1.1, 16 pipelined each        | **2.40M**   |        253k |   no HTTP/1 |       2.15M |             **+12.1%** |
+| HTTP/1.1, one request at a time    | 192k        |        147k |   no HTTP/1 |        194k |                  -1.4% |
 
 - **HTTP/2:** one core of libhttp answers 2.2 to 2.3 times as many requests as h2o or nghttpd over h2c, and 1.9 times
   as many over TLS. With 5 threads it answers 5.94M (h2c) and 5.18M (TLS), against 3.82M and 3.62M for the next best.
-- **HTTP/1.1:** 9 to 11% ahead of uWebSockets with pipelining. With one request at a time it is 1.5 to 5.4%
-  behind, which is inside the ±5% that this load varies from run to run.
+- **HTTP/1.1:** 12% ahead of uWebSockets with pipelining on one thread, 1.5% ahead on 5 threads, and within 1.5% of it
+  with one request at a time. The libhttp and uWebSockets numbers of the HTTP/1.1 rows come from the table under
+  Performance; h2o and nghttpd were measured in an earlier run of the same matrix.
+- **WebSockets:** within 1.5% of uWebSockets in every echo row (it was 2 to 7% behind before).
 - **Zero allocations per request** in steady state, over HTTP/1.1 and HTTP/2. A test fails if a request calls
   `operator new`.
 - **Hardened HTTP/2:** h2spec passes 146 of 146 over TLS. Budgets stop rapid reset (CVE-2023-44487), CONTINUATION
@@ -96,7 +98,7 @@ int main()
 - **Fast.** One `recv` and one `send` per request and no `epoll_ctl` on the
   request path; pipelined requests and HTTP/2 streams are answered in one write.
   On one core it answers more than twice as many HTTP/2 requests as h2o or
-  nghttpd, and 9 to 11% more pipelined HTTP/1.1 requests than uWebSockets.
+  nghttpd, and 12% more pipelined HTTP/1.1 requests than uWebSockets.
   With 5 threads it answers 8.7M pipelined requests per second -- see
   Performance below.
 - **Static by default.** C++17, Linux, Windows and macOS, no third-party dependency
@@ -467,7 +469,7 @@ more:
 
 All numbers in this section come from one machine: a 20-core ARM (10 Cortex-X925 and 10 Cortex-A725 cores), Linux.
 The server runs on X925 cores 5 to 9, and the load generator on X925 cores 15 to 19, so they do not share a core.
-Each number is the median of 3 runs. The runs of the servers alternate.
+Each number is the median of 5 runs, except where the text says otherwise. The runs of the servers alternate.
 
 `benchmarks/hello.cpp` (`-DHTTP_BUILD_BENCHMARKS=ON`, built as `http_bench_hello [threads] [port]`) answers `GET /`
 with `Hello, World!` and echoes WebSocket messages on `/`. uWebSockets (master, `-O3 -flto`, no TLS, no compression)
@@ -477,20 +479,38 @@ core.
 
 | Load                                              |     libhttp | uWebSockets | libhttp vs uWebSockets |
 |---------------------------------------------------|------------:|------------:|-----------------------:|
-| HTTP/1.1, 1 thread, 64 conns                      |  186k req/s |  197k req/s |                  -5.4% |
-| HTTP/1.1, 1 thread, 64 conns, 16 pipelined each   | 2.38M req/s | 2.14M req/s |             **+11.2%** |
-| HTTP/1.1, 5 threads, 256 conns                    |  877k req/s |  883k req/s |                  -0.7% |
-| HTTP/1.1, 5 threads, 256 conns, 16 pipelined each | 8.68M req/s | 8.88M req/s |                  -2.2% |
-| WebSocket echo, 1 thread, 64 conns, 20 B          |  195k msg/s |  186k msg/s |              **+4.8%** |
-| WebSocket echo, 1 thread, 64 conns, 1 KiB         |  162k msg/s |  169k msg/s |                  -4.1% |
-| WebSocket echo, 1 thread, 512 conns, 16 KiB       |  109k msg/s |  125k msg/s |                 -12.8% |
-| WebSocket echo, 5 threads, 256 conns, 20 B        | 1.14M msg/s | 1.19M msg/s |                  -3.9% |
+| HTTP/1.1, 1 thread, 64 conns                      |  192k req/s |  194k req/s |                  -1.4% |
+| HTTP/1.1, 1 thread, 64 conns, 16 pipelined each   | 2.40M req/s | 2.15M req/s |             **+12.1%** |
+| HTTP/1.1, 5 threads, 256 conns                    |  882k req/s |  879k req/s |                  +0.4% |
+| HTTP/1.1, 5 threads, 256 conns, 16 pipelined each | 8.91M req/s | 8.77M req/s |              **+1.5%** |
+| WebSocket echo, 1 thread, 64 conns, 20 B          |  200k msg/s |  199k msg/s |                  +0.6% |
+| WebSocket echo, 1 thread, 64 conns, 1 KiB         |  162k msg/s |  164k msg/s |                  -1.5% |
+| WebSocket echo, 1 thread, 512 conns, 16 KiB       |  124k msg/s |  126k msg/s |                  -1.1% |
+| WebSocket echo, 5 threads, 256 conns, 20 B        | 1.18M msg/s | 1.19M msg/s |                  -1.1% |
 
-The rows with one request or one message at a time vary by about 5% from run to run. For example, the run for the
-table at the top of this file gave 193k against 196k (-1.5%) for the first row. With 16 pipelined requests the
-difference is stable: one thread of libhttp is 9 to 11% faster in every run. With 5 threads, the load generator's 5
-cores are the limit, so those rows are close for both servers. More than 90% of the server's time is in the kernel
-(`recv`, `send`, `epoll_wait`), so most differences come from how often each side wakes up.
+The first row is the median of 18 runs, because two of its first 5 runs were 8% low. The one-thread rows vary by up
+to 15% from run to run, and the ranges of the two servers overlap in each of them, except the pipelined row. With 16
+pipelined requests one thread of libhttp is 12% faster in every run. With 5 threads on HTTP/1.1, the load generator's
+5 cores are the limit, so those rows are close for both servers.
+
+The 5-thread WebSocket row does not vary, and there uWebSockets is 1.1% ahead. Before this work it was 3.9% ahead,
+and 7.2% ahead in the 1 KiB row. More than 90% of the server's time is in the kernel (`recv`, `send`, `epoll_wait`).
+Both servers make the same system calls and send the same packets. The difference that is left is cache use: libhttp
+runs 1,130 instructions for each echoed message and uWebSockets runs 780, and the larger code pushes kernel code out
+of the instruction cache.
+
+These changes closed most of the gap:
+
+- A connection's per-message fields are together in the first cache lines of its objects. Data cache misses for each
+  message went from 27 to 15.
+- A write that the socket takes at once makes no callback and moves no buffer.
+- The WebSocket unmasking loop compiles to one vector XOR. It was 7 times slower.
+- `recv` and `send` go to the kernel without glibc's cancellation checks.
+- An HTTP/1.1 keep-alive response has no `Connection` field (HTTP/1.1 connections are persistent by default).
+- The benchmark is built with link-time optimization, as uWebSockets is.
+
+The io_uring backend (see below) was measured again for this work. On this machine it is 11 to 13% slower than epoll
+on these loads, so epoll stays the default.
 
 Over HTTP/2 on the same machine, one server thread of libhttp answers 1.90M requests per second over h2c and 1.54M
 over TLS, with 16 streams on each of 64 connections. h2o 2.2.5 answers 817k and 826k, and nghttpd answers 878k and
@@ -500,7 +520,7 @@ table, the procedure, what decides the HTTP/1.1 rows, and older measurements on 
 To reproduce, pin the server and the client to different cores:
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHTTP_BUILD_BENCHMARKS=ON
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHTTP_BUILD_BENCHMARKS=ON -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
 cmake --build build -j
 taskset -c 5 build/http_bench_hello 1 8080 &
 taskset -c 15-19 h2load --h1 -t 5 -c 64 -D 8 --warm-up-time=2 http://127.0.0.1:8080/
@@ -516,7 +536,9 @@ taskset -c 16 stdbuf -oL ws_load_test 32 127.0.0.1 8080 0 0 20                  
 backend for one on io_uring: every read and write of a round goes to the
 kernel in the one `io_uring_enter` that also waits for completions, reads
 take their buffer from a group the loop provides, accept is multishot. Same
-`IoLoop` API, same behavior, all tests pass on it. Measured against the
+`IoLoop` API, same behavior. On the ARM machine of the table above, 4 of the 44
+tests time out on this backend (`http_client`, `http_client_tls`,
+`http_client_http2`, `http_limits`); the cause is not known yet. Measured against the
 epoll backend on the 2x Xeon Gold 6252 machine of `benchmarks/benchmarks.md`,
 with bombardier and wrk. This table compares only the two backends, and it is
 older than the table above:

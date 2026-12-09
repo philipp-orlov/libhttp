@@ -55,6 +55,15 @@ public:
     bool isOpen() const { return connection_->isOpen(); }
     void preferEdgeTriggered() { connection_->preferEdgeTriggered(); }
     const std::string& peerAddress() const { return connection_->peerAddress(); }
+    /// The connection itself when no TLS runs on it, or null: its reads and writes then need no detour through here.
+    TcpConnection* plain() const
+    {
+#ifdef HTTP_WITH_SSL
+        if (ssl_)
+            return nullptr;
+#endif
+        return connection_.get();
+    }
     /// The protocol ALPN chose ("h2", "http/1.1"), or empty: once the handshake is done.
     std::string_view selectedProtocol() const;
     /// Why the peer's certificate was refused, or empty: for the error of a client whose handshake failed.

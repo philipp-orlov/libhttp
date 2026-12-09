@@ -252,14 +252,14 @@ std::string allowedHeaderNames(std::string_view requested, const std::vector<std
 // in the buffer, one response, one send(). Only the input already in hand is
 // answered in a batch; the Session never waits for more to arrive.
 // ---------------------------------------------------------------------
-class Session : private internal::H2ServerHost
+class alignas(64) Session : private internal::H2ServerHost
 {
 public:
     Session(Server& server, IoLoop& loop, size_t loopIndex)
         : server_(server),
           loop_(loop),
-          loopIndex_(loopIndex),
           readBuffer_(server.buffers_),
+          loopIndex_(loopIndex),
           context_(request_, response_)
     {
         // One context serves every request of the Session (reset() between
@@ -278,6 +278,7 @@ public:
     void attach(std::shared_ptr<internal::TlsStream> connection, std::string peerIp = {})
     {
         connection_ = std::move(connection);
+        plain_ = connection_->plain();
         peerIp_ = std::move(peerIp);
         peerAddress_.assign(connection_->peerAddress());
         ++connectionGeneration_;
@@ -296,6 +297,7 @@ public:
         largeBody_.clear();
         largePooledBody_ = Buffer();
         largeBodyOffset_ = 0;
+        hasLargeBody_ = false;
         writeInFlight_ = false;
         reading_ = false;
         processing_ = false;
@@ -316,6 +318,8 @@ public:
         webSocketPartialBytes_ = 0;
         outFrames_.clear();
         webSocketMaxMessageBytes_ = server_.config().maxWebSocketMessageBytes;
+        webSocketUnqueuedFits_ = false;
+        webSocketTimeoutFresh_ = false;
         webSocketIdleSeconds_ = server_.config().keepAliveTimeoutSeconds;
         webSocketClosing_ = false;
         webSocketPendingMessage_.clear();
@@ -488,7 +492,7 @@ public:
 
 private:
     // What to do once every corked byte has been written.
-    enum class AfterFlush
+    enum class AfterFlush : uint8_t
     {
         None,
         Close,    // the last response asked for (or forced) Connection: close
@@ -548,9 +552,11 @@ private:
                 return;
             }
         }
-        connection_->asyncRead(nullptr, 0, [this](IoResult result) {
-            onReadComplete(result, ReadTarget::LoopBuffer);
-        });
+        const auto completed = [this](IoResult result) { onReadComplete(result, ReadTarget::LoopBuffer); };
+        if (plain_)
+            plain_->asyncRead(nullptr, 0, completed);
+        else
+            connection_->asyncRead(nullptr, 0, completed);
     }
 
     void onReadComplete(IoResult result, ReadTarget target)
@@ -602,6 +608,14 @@ private:
             // callback returns.
             const unsigned char* arrived = result.data;
             if (isWebSocket_) {
+                // The idle timeout is set as of now: what the handling of these frames and the write of the
+                // answers would set again is the same, so those calls return at once (see resetTimeout).
+                struct Fresh
+                {
+                    explicit Fresh(bool& flag) : flag_(flag) { flag_ = true; }
+                    ~Fresh() { flag_ = false; }
+                    bool& flag_;
+                } fresh(webSocketTimeoutFresh_);
                 if (target == ReadTarget::ReadBuffer) {
                     readBuffer_.setSize(readBuffer_.size() + result.bytes);
                     processWebSocketInput(readBuffer_.view());
@@ -947,6 +961,7 @@ private:
                 // Written straight from the handler's block, which goes back
                 // to the pool once it is on the wire.
                 largePooledBody_ = std::move(response_.pooledBody);
+                hasLargeBody_ = !largePooledBody_.empty();
                 stalled_ = true;
             }
         } else if (hasBody && !response_.body.empty()) {
@@ -956,6 +971,7 @@ private:
                 // Written straight from the handler's own string, after the
                 // corked bytes, rather than copied; parsing waits for it.
                 largeBody_.swap(response_.body);
+                hasLargeBody_ = true;
                 stalled_ = true;
             }
         }
@@ -1010,6 +1026,25 @@ private:
                     return;
                 }
                 finishLargeBody();
+                struct Nesting
+                {
+                    Nesting() { ++t_inlineCompletions; }
+                    ~Nesting() { --t_inlineCompletions; }
+                } nesting;
+                onWriteComplete(IoResult{sent, true, 0});
+                return;
+            }
+            writeData_.erase(0, sent);
+        } else if (!hasLargeBody() && t_inlineCompletions < kMaxInlineCompletions) {
+            // The usual case: the socket takes all that is corked at once. No buffer changes hands and no
+            // callback is made for it. (Over TLS nothing is taken here, and the write below does the work.)
+            const size_t sent = plain_ ? plain_->tryWrite(reinterpret_cast<const unsigned char*>(writeData_.data()),
+                                                          writeData_.size(), nullptr, 0)
+                                       : 0;
+            if (sent == writeData_.size()) {
+                writeData_.clear();
+                webSocketCorkedFrames_ = 0;
+                webSocketPartialBytes_ = 0;
                 struct Nesting
                 {
                     Nesting() { ++t_inlineCompletions; }
@@ -1081,7 +1116,7 @@ private:
             closeAndCleanup();
     }
 
-    bool hasLargeBody() const { return !largeBody_.empty() || !largePooledBody_.empty(); }
+    bool hasLargeBody() const { return hasLargeBody_; }
 
     std::string_view largeBody() const
     {
@@ -1095,6 +1130,7 @@ private:
             largePooledBody_ = Buffer();
 
         largeBodyOffset_ = 0;
+        hasLargeBody_ = false;
     }
 
     void writeLargeBody()
@@ -1284,6 +1320,8 @@ private:
         webSocketMaxMessageBytes_ = route.options.maxMessageBytes
                                         ? std::min<size_t>(route.options.maxMessageBytes, 16u * 1024 * 1024)
                                         : server_.config().maxWebSocketMessageBytes;
+        webSocketUnqueuedFits_ = server_.config().maxWebSocketQueuedFrames >= 1 &&
+                                 server_.config().maxWebSocketQueuedBytes >= webSocketMaxMessageBytes_ + 10;
         webSocketIdleSeconds_ = route.options.idleTimeoutSeconds > 0
                                     ? route.options.idleTimeoutSeconds
                                     : server_.config().keepAliveTimeoutSeconds;
@@ -1504,7 +1542,8 @@ private:
         }
         if (!closing_) {
             keepUnconsumed(input, offset);
-            if (readBuffer_.empty()) {
+            // (Without a block, no frame was ever kept in part, and there is nothing to reset.)
+            if (readBuffer_.empty() && readBuffer_.capacity()) {
                 webSocketFrameBytesNeeded_ = 0;
                 // A block grown for one big frame goes back to the pool
                 // rather than staying leased to this connection.
@@ -1682,7 +1721,9 @@ private:
             return;
         }
         const auto overLimit = [this, &payload] { return overQueueLimit(payload.size()); };
-        if (overLimit()) {
+        // With nothing queued, the answer is known without the server's limits (see webSocketUnqueuedFits_).
+        const bool nothingQueued = writeData_.empty() && !writeInFlight_ && outFrames_.empty();
+        if (!(webSocketUnqueuedFits_ && nothingQueued) && overLimit()) {
             bool fits = false;
             while (!fits && server_.config().dropOldestWebSocketFrames && dropOldestFrame())
                 fits = !overLimit();
@@ -1962,6 +2003,9 @@ private:
     // handler set none), Connection, Server, CORS -- are written straight
     // into the head rather than first inserted into `response.headers` and
     // looked up again, all in one pass over the handler's own headers.
+    // An HTTP/1.1 connection stays open without "Connection: keep-alive" (RFC 9112, 9.3); HTTP/1.0 needs it.
+    bool persistentByDefault() const { return request_.versionMajor == 1 && request_.versionMinor >= 1; }
+
     void serializeHead(const HttpResponse& response, bool keepAlive, bool withContentLength)
     {
         const int status = wireStatus(response.status);
@@ -1996,7 +2040,9 @@ private:
                     } while (value);
                     size += sizeof("Content-Length: ") - 1 + count + 2;
                 }
-                const std::string& tail = keepAlive ? server_.headTailKeepAlive_ : server_.headTailClose_;
+                const std::string& tail = !keepAlive         ? server_.headTailClose_
+                                          : persistentByDefault() ? server_.headTailPersistent_
+                                                                  : server_.headTailKeepAlive_;
                 size += tail.size();
                 const size_t at = writeData_.size();
                 writeData_.resize(at + size);
@@ -2052,7 +2098,7 @@ private:
             head.putDecimal(bodySize(response));
             head.put("\r\n");
         }
-        if (!hasConnection)
+        if (!hasConnection && !(keepAlive && persistentByDefault()))
             head.put(keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
 
         if (!hasServer) {
@@ -2074,6 +2120,9 @@ private:
 
     void resetTimeout()
     {
+        if (webSocketTimeoutFresh_)
+            return;
+
         active_ = true;
         trimmed_ = false;
         // The round's cached clock is plenty: the timer has a second of slack.
@@ -2196,6 +2245,7 @@ private:
 
         connection_->close();
         connection_.reset();
+        plain_ = nullptr;
         server_.connectionClosed(loopIndex_, peerIp_);
         webSocketConnection_.reset();
         streamConnection_.reset();
@@ -2281,82 +2331,89 @@ private:
         return kept;
     }
 
+    // What every read and write of a connection uses comes first and together, in the Session's first four cache
+    // lines (the class is aligned to one). With many connections a Session is cold when its next message arrives,
+    // and each further line it touches is a cache miss -- for the kernel too, whose data the Session's lines push
+    // out.
     Server& server_;
     IoLoop& loop_;
-    const size_t loopIndex_;
-    std::shared_ptr<internal::TlsStream> connection_;
+    TcpConnection* plain_ = nullptr;  ///< connection_'s own connection when no TLS runs on it (TlsStream::plain)
+    std::string writeData_;     // corked output, not yet handed to the socket
+
+    uint64_t timeoutTimerId_ = 0;
+    std::chrono::steady_clock::time_point timerDue_{};  ///< where the timer is set
+    std::chrono::steady_clock::time_point deadline_{};  ///< when the connection times out: timerDue_ or later
+    int webSocketIdleSeconds_ = 0;        // this connection's route idle timeout
+    bool writeInFlight_ = false;
+    bool reading_ = false;
+    bool processing_ = false;   // inside processHttp()'s loop
+    bool stalled_ = false;      // parsing suspended until the socket catches up
+    AfterFlush afterFlush_ = AfterFlush::None;
+    bool hasLargeBody_ = false;    // largeBody_ or largePooledBody_ holds a body
+    bool requestStarted_ = false;  // bytes of a request have arrived and it is not yet answered
+    bool served_ = false;          // a response has been corked on this connection
+    bool headerPhase_ = false;     // the request line and headers are not complete yet
+    bool closing_ = true;
+    bool responseStarted_ = false;
+    bool handlerPending_ = false;  // a handler returned without answering and has not called done
+    bool zombie_ = false;          // connection closed, Session kept for the pending handler
+    bool active_ = false;   // traffic since the last idle sweep (resetTimeout)
+    bool trimmed_ = false;  // trimIfIdle() has run and nothing has happened since
+    bool isWebSocket_ = false;
+    bool webSocketClosing_ = false;
+    bool webSocketHasPendingMessage_ = false;
+    bool webSocketTimeoutFresh_ = false;  // inside onReadComplete of a WebSocket, after its resetTimeout
+    bool webSocketUnqueuedFits_ = false;  // a frame within the message limit is within the queue limits when nothing waits
+    WsOpcode webSocketPendingOpcode_ = WsOpcode::Text;
+    bool requestFresh_ = true;  // nothing of the next request is parsed yet: a raw route may still claim it
+    bool isRaw_ = false;
+    bool rawPaused_ = false;
+    bool rawEof_ = false;
+    bool rawCloseAfterFlush_ = false;
+    bool rawInWrite_ = false;
+    bool rawDrainPosted_ = false;
+    bool isH2_ = false;
+    bool isStreaming_ = false;
+    bool streamWriteInFlight_ = false;
+
+    std::shared_ptr<WebSocketConnection> webSocketConnection_;
+    size_t webSocketMaxMessageBytes_ = 0; // this connection's route limit
+    size_t webSocketCorkedFrames_ = 0;    // frames in writeData_
     // Bumped per attach(): tells a stale WebSocket/stream handle from a live one.
     uint64_t connectionGeneration_ = 0;
-
+    internal::OutFrameQueue outFrames_;   // pooled frames behind writeData_ (send(Buffer&&))
     Buffer readBuffer_;
+
+    const size_t loopIndex_;
+    std::shared_ptr<internal::TlsStream> connection_;
+    std::string pendingWrite_;  // the batch the socket is taking right now
+    size_t webSocketInFlightFrames_ = 0;  // frames in pendingWrite_
+    size_t webSocketFrameBytesNeeded_ = 0;  // full size of the frame readBuffer_ holds the start of
+    size_t webSocketPartialBytes_ = 0;    // writeData_'s start: the rest of a frame already begun
+    std::chrono::steady_clock::time_point requestDeadline_;
+    std::chrono::steady_clock::time_point headerDeadline_;
+    uint64_t requestGeneration_ = 0;
+
+    // HTTP/1.1 requests use these too; the rest is for one kind of connection, or rare.
     HttpParser parser_;
     HttpRequest request_;
     HttpResponse response_;
     HttpContext context_;
     std::vector<std::pair<std::string, std::string>> routeParams_;
     std::string peerAddress_;   // "host:port", what context_.remoteAddress() reads
-    std::string writeData_;     // corked output, not yet handed to the socket
-    std::string pendingWrite_;  // the batch the socket is taking right now
     std::string largeBody_;     // a body written after pendingWrite_ without being copied
     Buffer largePooledBody_;    // the same for a body in a pooled block (HttpResponse::pooledBody)
     size_t largeBodyOffset_ = 0;  // bytes of the large body already written
     size_t retainedBytes_ = 0;    // what trimRetained() kept when this Session was last released
-    bool writeInFlight_ = false;
-    bool reading_ = false;
-    bool processing_ = false;   // inside processHttp()'s loop
-    bool stalled_ = false;      // parsing suspended until the socket catches up
-    AfterFlush afterFlush_ = AfterFlush::None;
     const WebSocketHandler* upgradeHandler_ = nullptr;
-    uint64_t timeoutTimerId_ = 0;
-    std::chrono::steady_clock::time_point timerDue_{};  ///< where the timer is set
-    std::chrono::steady_clock::time_point deadline_{};  ///< when the connection times out: timerDue_ or later
-    std::chrono::steady_clock::time_point requestDeadline_;
-    bool requestStarted_ = false;  // bytes of a request have arrived and it is not yet answered
-    bool served_ = false;          // a response has been corked on this connection
-    bool headerPhase_ = false;     // the request line and headers are not complete yet
-    std::chrono::steady_clock::time_point headerDeadline_;
     std::string peerIp_;           // key in SessionPool::perIp, empty when not counted
-    bool closing_ = true;
-    bool responseStarted_ = false;
-    uint64_t requestGeneration_ = 0;
-    bool handlerPending_ = false;  // a handler returned without answering and has not called done
-    bool zombie_ = false;          // connection closed, Session kept for the pending handler
     uint64_t zombieTimerId_ = 0;
-
-    bool active_ = false;   // traffic since the last idle sweep (resetTimeout)
-    bool trimmed_ = false;  // trimIfIdle() has run and nothing has happened since
-
-    bool isWebSocket_ = false;
-    std::shared_ptr<WebSocketConnection> webSocketConnection_;
-    size_t webSocketFrameBytesNeeded_ = 0;  // full size of the frame readBuffer_ holds the start of
-    internal::OutFrameQueue outFrames_;   // pooled frames behind writeData_ (send(Buffer&&))
-    size_t webSocketMaxMessageBytes_ = 0; // this connection's route limit
-    int webSocketIdleSeconds_ = 0;        // and idle timeout
-    size_t webSocketCorkedFrames_ = 0;    // frames in writeData_
-    size_t webSocketInFlightFrames_ = 0;  // frames in pendingWrite_
-    size_t webSocketPartialBytes_ = 0;    // writeData_'s start: the rest of a frame already begun
-    bool webSocketClosing_ = false;
     std::string webSocketPendingMessage_;
-    WsOpcode webSocketPendingOpcode_ = WsOpcode::Text;
-    bool webSocketHasPendingMessage_ = false;
-
-    bool requestFresh_ = true;  // nothing of the next request is parsed yet: a raw route may still claim it
-    bool isRaw_ = false;
     std::shared_ptr<RawConnection> rawConnection_;
-    bool rawPaused_ = false;
-    bool rawEof_ = false;
-    bool rawCloseAfterFlush_ = false;
-    bool rawInWrite_ = false;
-    bool rawDrainPosted_ = false;
-
-    bool isH2_ = false;
     // Made at the Session's first HTTP/2 connection and kept with it, streams and all.
     std::unique_ptr<internal::H2ServerConnection> h2_;
     size_t h2Dispatched_ = 0;  ///< requests the current h2Input handed out
-
-    bool isStreaming_ = false;
     std::shared_ptr<StreamingConnection> streamConnection_;
-    bool streamWriteInFlight_ = false;
     std::string streamWriteBuffer_;
 };
 
@@ -2423,6 +2480,7 @@ Server::Server(ServerConfig config) : config_(std::move(config))
             tail += "Vary: Origin\r\n";
     }
     tail += "\r\n";
+    headTailPersistent_ = tail;
     headTailKeepAlive_ = "Connection: keep-alive\r\n" + tail;
     headTailClose_ = "Connection: close\r\n" + tail;
 }

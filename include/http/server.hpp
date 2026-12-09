@@ -304,8 +304,9 @@ private:
     void connectionClosed(size_t index, const std::string& peerIp);
 
     ServerConfig config_;
-    // "Connection: ...\r\nServer: ...\r\n[CORS]\r\n": the fixed end of every
+    // "[Connection: ...\r\n]Server: ...\r\n[CORS]\r\n": the fixed end of every
     // response head, assembled once (see Session::serializeHead).
+    std::string headTailPersistent_;  ///< HTTP/1.1 keep-alive: no Connection field
     std::string headTailKeepAlive_;
     std::string headTailClose_;
     std::unique_ptr<internal::ServerTls> tls_;

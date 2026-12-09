@@ -52,7 +52,10 @@ try {
             context.json(json::Json{{"message", "Hello, World!"}});
         })
         .onWebSocket("/", [](std::shared_ptr<http::WebSocketConnection> socket) {
-            socket->onMessage([socket](std::string_view data, bool binary) { socket->send(data, binary); });
+            // The connection owns its handler, so the handler refers to it by plain pointer. (std::function keeps
+            // a captured shared_ptr on the heap: one more cache line for each message.)
+            http::WebSocketConnection* self = socket.get();
+            socket->onMessage([self](std::string_view data, bool binary) { self->send(data, binary); });
         });
     std::fprintf(stderr, "http_bench_hello: %u thread(s) on port %u\n", config.ioThreads, config.port);
     server.run([] { return stopRequested != 0; });

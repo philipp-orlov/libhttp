@@ -56,7 +56,7 @@ struct WebSocketRouteOptions
 // send/close implementations are injected by the owning connection
 // session (see server.cpp) so this header stays free of any dependency on
 // the internal session/reactor machinery.
-class WebSocketConnection : public std::enable_shared_from_this<WebSocketConnection>
+class alignas(64) WebSocketConnection : public std::enable_shared_from_this<WebSocketConnection>
 {
 public:
     using MessageHandler = std::function<void(std::string_view data, bool isBinary)>;
@@ -181,13 +181,16 @@ public:
     }
 
 private:
-    MessageHandler onMessage_;
+    // The object's first cache line: used when the connection closes.
     CloseHandler onClose_;
+    uint16_t closeCode_ = 1006;
+    // Its second, whole: the two that every message uses. A connection is cold when its next message arrives, and
+    // each line it touches is a cache miss.
+    alignas(64) MessageHandler onMessage_;
     std::function<void(std::string_view, bool)> sendFunction_;
     std::function<void(Buffer&&, bool)> sendBufferFunction_;
     std::function<void(uint16_t, std::string_view)> closeFunction_;
     std::string subprotocol_;
-    uint16_t closeCode_ = 1006;
     std::string closeReason_;
     std::shared_ptr<void> userData_;
     std::mutex postMutex_;
