@@ -18,12 +18,16 @@
 #include "http/platform.hpp"
 #include "http/websocket.hpp"
 
-#if defined(HTTP_WITH_SSL) && !defined(HTTP_TLS_SCHANNEL)  // on SChannel: no wss:// in this client
+#if defined(HTTP_TLS_SCHANNEL)
+#include "http/internal/tls_stream.hpp"
+#define HTTP_WS_CLIENT_TLS 1
+#elif defined(HTTP_WITH_SSL)
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #define HTTP_WS_CLIENT_TLS 1
+#define HTTP_WS_CLIENT_OPENSSL 1
 #endif
 
 #if defined(HTTP_WINDOWS)
@@ -151,7 +155,7 @@ void setBlocking(sys::socket_t socket)
 #endif
 }
 
-#if defined(HTTP_WS_CLIENT_TLS) && defined(HTTP_WINDOWS)
+#if defined(HTTP_WS_CLIENT_OPENSSL) && defined(HTTP_WINDOWS)
 // OpenSSL does not read the Windows certificate store, so the machine's trusted roots are handed over one by one.
 // Returns how many were added.
 int loadWindowsRoots(SSL_CTX* context)
@@ -295,7 +299,7 @@ struct WebSocketClient::Impl
 
     ~Impl() { releaseSocket(); }
 
-#ifdef HTTP_WS_CLIENT_TLS
+#ifdef HTTP_WS_CLIENT_OPENSSL
     // OpenSSL objects are not safe for a reader and a writer at once, so every SSL_* call on `ssl`
     // runs under tlsMutex and the socket is non-blocking: a call that would wait releases the
     // mutex and polls instead.
@@ -445,6 +449,141 @@ struct WebSocketClient::Impl
         std::lock_guard<std::mutex> lock(tlsMutex);
         return ssl && SSL_pending(ssl) > 0;
     }
+#elif defined(HTTP_WS_CLIENT_TLS)
+    // SChannel: the session only encrypts and decrypts; the cipher text goes to and from the non-blocking socket here.
+    // Every call on `ssl` runs under tlsMutex; the socket writes run outside it, in order under sendMutex.
+    std::unique_ptr<internal::TlsClientSession> ssl;
+    std::mutex tlsMutex;
+
+    // Sends the bytes of `data`, waiting for room in the socket until `deadline`.
+    void sendCipher(const std::vector<unsigned char>& data, Clock::time_point deadline)
+    {
+        size_t at = 0;
+        while (at < data.size()) {
+            const int size = static_cast<int>(std::min<size_t>(data.size() - at, 1u << 30));
+            const SignedSize sent = ::send(fd, reinterpret_cast<const char*>(data.data() + at), size, kSendFlags);
+            if (sent >= 0) {
+                at += static_cast<size_t>(sent);
+                continue;
+            }
+            const int error = sys::lastSocketError();
+            if (!interrupted(error) && !sys::wouldBlock(error))
+                throw WebSocketError(Kind::Io, "send failed: " + socketErrorText(error));
+            if (Clock::now() >= deadline)
+                throw WebSocketError(Kind::Connect, "the TLS handshake timed out");
+            PollFd p{};
+            p.fd = fd;
+            p.events = POLLOUT;
+            pollSockets(&p, 1, deadline == Clock::time_point::max() ? 1000 : millisUntil(deadline));
+        }
+    }
+
+    // Reads what the socket has into the session: false when nothing was ready, -1 at the end of the stream.
+    int receiveCipher()
+    {
+        char chunk[16384];
+        const SignedSize got = ::recv(fd, chunk, static_cast<int>(sizeof(chunk)), 0);
+        if (got > 0) {
+            ssl->putInput(reinterpret_cast<const unsigned char*>(chunk), static_cast<size_t>(got));
+            return 1;
+        }
+        if (got == 0)
+            return -1;
+        const int error = sys::lastSocketError();
+        if (interrupted(error) || sys::wouldBlock(error))
+            return 0;
+        throw WebSocketError(Kind::Io, "recv failed: " + socketErrorText(error));
+    }
+
+    void tlsHandshake(const WebSocketUrl& url, const WebSocketClientOptions& options, Clock::time_point deadline)
+    {
+        try {
+            ssl = std::make_unique<internal::TlsClientSession>(
+                internal::makeClientTlsContext(!options.insecureSkipVerify, options.caFile), url.host);
+        } catch (const std::exception& e) {
+            throw WebSocketError(Kind::Tls, e.what());
+        }
+        for (;;) {
+            const internal::TlsClientSession::Result result = ssl->handshake();
+            std::vector<unsigned char> out;
+            out.swap(ssl->output());
+            sendCipher(out, deadline);
+            if (result == internal::TlsClientSession::Ok)
+                return;
+            if (result != internal::TlsClientSession::WantRead) {
+                std::string why = "TLS handshake failed";
+                if (!ssl->verifyError().empty())
+                    why += " (certificate: " + ssl->verifyError() + ")";
+                throw WebSocketError(Kind::Tls, why);
+            }
+            for (;;) {
+                const int got = receiveCipher();
+                if (got > 0)
+                    break;
+                if (got < 0)
+                    throw WebSocketError(Kind::Tls, "TLS handshake failed: the connection was closed");
+                if (Clock::now() >= deadline)
+                    throw WebSocketError(Kind::Connect, "the TLS handshake timed out");
+                PollFd p{};
+                p.fd = fd;
+                p.events = POLLIN;
+                pollSockets(&p, 1, millisUntil(deadline));
+            }
+        }
+    }
+
+    void tlsSendAll(const char* data, size_t size)
+    {
+        std::vector<unsigned char> out;
+        {
+            std::lock_guard<std::mutex> lock(tlsMutex);
+            if (!ssl)
+                throw WebSocketError(Kind::Io, "send failed: the connection is closed");
+            const auto* bytes = reinterpret_cast<const unsigned char*>(data);
+            while (size) {
+                const size_t taken = ssl->write(bytes, size);
+                if (!taken) {
+                    abortSocket();
+                    throw WebSocketError(Kind::Io, "TLS send failed");
+                }
+                bytes += taken;
+                size -= taken;
+            }
+            out.swap(ssl->output());
+        }
+        try {
+            sendCipher(out, Clock::time_point::max());
+        } catch (...) {
+            abortSocket();
+            throw;
+        }
+    }
+
+    // One read of plain text into `chunk`; 0 when nothing is ready, -1 at the end of the stream.
+    SignedSize tlsRecv(char* chunk, size_t size)
+    {
+        std::lock_guard<std::mutex> lock(tlsMutex);
+        if (!ssl)
+            return -1;
+        for (;;) {
+            size_t got = 0;
+            switch (ssl->read(reinterpret_cast<unsigned char*>(chunk), size, got)) {
+            case internal::TlsClientSession::Ok: return static_cast<SignedSize>(got);
+            case internal::TlsClientSession::Closed: return -1;
+            case internal::TlsClientSession::Error: throw WebSocketError(Kind::Io, "TLS receive failed");
+            case internal::TlsClientSession::WantRead: break;
+            }
+            const int more = receiveCipher();
+            if (more <= 0)
+                return more;
+        }
+    }
+
+    bool tlsPending()
+    {
+        std::lock_guard<std::mutex> lock(tlsMutex);
+        return ssl && ssl->pending();
+    }
 #endif
 
     // Ends the connection without freeing anything, so it is safe while another thread is in receive() (which
@@ -461,7 +600,7 @@ struct WebSocketClient::Impl
     void releaseSocket() noexcept
     {
         open = false;
-#ifdef HTTP_WS_CLIENT_TLS
+#ifdef HTTP_WS_CLIENT_OPENSSL
         {
             // One critical section: another thread may be inside SSL_read or SSL_write.
             std::lock_guard<std::mutex> lock(tlsMutex);
@@ -476,6 +615,20 @@ struct WebSocketClient::Impl
             if (sslContext) {
                 SSL_CTX_free(sslContext);
                 sslContext = nullptr;
+            }
+        }
+#elif defined(HTTP_WS_CLIENT_TLS)
+        {
+            std::lock_guard<std::mutex> lock(tlsMutex);
+            if (ssl) {
+                if (fd != sys::kInvalidSocket) {
+                    // close_notify, best effort; the socket is non-blocking
+                    ssl->shutdown();
+                    const std::vector<unsigned char>& out = ssl->output();
+                    if (!out.empty())
+                        ::send(fd, reinterpret_cast<const char*>(out.data()), static_cast<int>(out.size()), kSendFlags);
+                }
+                ssl.reset();
             }
         }
 #endif

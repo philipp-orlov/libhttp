@@ -34,10 +34,39 @@ TlsContext makeTlsContextFromPem(const std::string& certificatePem, const std::s
                                  const std::string& passphrase);
 /// A context for client connections: TLS 1.2 or later, the peer's certificate checked against `caFile` (a PEM bundle)
 /// or the system's roots when it is empty, or not checked at all with `verifyPeer` false.
-/// `http2`: "h2" is offered in ALPN before "http/1.1" (the OpenSSL build only).
+/// `http2`: "h2" is offered in ALPN before "http/1.1".
 TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool http2 = false);
-/// A server context offers "h2" in ALPN before "http/1.1" (the OpenSSL build only; elsewhere this does nothing).
+/// A server context offers "h2" in ALPN before "http/1.1" (without TLS, this does nothing).
 void offerHttp2(const TlsContext& context);
+
+#if defined(HTTP_TLS_SCHANNEL)
+/// One TLS client connection without a loop, for a blocking caller (WebSocketClient): the caller moves the cipher text
+/// between the socket and putInput() / output().
+class TlsClientSession
+{
+public:
+    enum Result { Ok, WantRead, Closed, Error };
+
+    TlsClientSession(const TlsContext& context, const std::string& serverName);
+    ~TlsClientSession();
+    /// Ok when the handshake is done, WantRead for more input, Error (verifyError() tells a refused certificate).
+    Result handshake();
+    /// Plain text into `buffer`: Ok with `got` bytes, WantRead, Closed at the peer's close_notify, or Error.
+    Result read(unsigned char* buffer, size_t capacity, size_t& got);
+    /// Encrypts up to one record of `data` into output(); returns the bytes taken (0: failed).
+    size_t write(const unsigned char* data, size_t size);
+    /// Puts this side's close_notify in output().
+    void shutdown();
+    void putInput(const unsigned char* data, size_t size);
+    std::vector<unsigned char>& output();
+    /// read() has bytes to give without more input.
+    bool pending() const;
+    const std::string& verifyError() const;
+
+private:
+    std::unique_ptr<SchannelSession> session_;
+};
+#endif
 
 class TlsStream : public std::enable_shared_from_this<TlsStream>
 {

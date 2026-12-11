@@ -5,7 +5,7 @@
 // OpenSSL. SchannelSession works as OpenSSL's memory BIOs do: cipher text goes in with putInput and comes out of
 // output(); the stream moves it to and from the connection.
 //
-// - Client: TLS 1.2 or 1.3, SNI and ALPN (http/1.1). The peer's certificate is checked here, not by SChannel: the
+// - Client: TLS 1.2 or 1.3, SNI and ALPN (h2 when asked, then http/1.1). The peer's certificate is checked here, not by SChannel: the
 //   chain against the system's roots (or only those of the caFile), then the host name; the reasons have OpenSSL's
 //   words, which the callers map to Node's codes.
 // - Server: the certificate and key from PEM. SChannel uses the key in another process (LSASS), so the key is stored
@@ -40,6 +40,7 @@ struct SchannelContext
 {
     bool server = false;
     bool verifyPeer = false;
+    bool http2 = false;                   ///< ALPN offers h2 before http/1.1 (offerHttp2, or a client's http2)
     CredHandle credentials{};
     bool haveCredentials = false;
     HCERTSTORE certificates = nullptr;    ///< server: its chain; client with a caFile: the trusted roots
@@ -307,6 +308,15 @@ public:
     std::vector<unsigned char>& output() { return out_; }
     void putInput(const unsigned char* data, size_t size) { in_.insert(in_.end(), data, data + size); }
     const std::string& verifyError() const { return verifyError_; }
+    /// The protocol ALPN chose, or empty.
+    const std::string& protocol() const { return protocol_; }
+    /// Plain text to read, or a whole record not decrypted yet: read() gives bytes without more input.
+    bool pending() const
+    {
+        if (plainAt_ < plain_.size())
+            return true;
+        return in_.size() >= 5 && in_.size() >= 5 + ((size_t(in_[3]) << 8) | in_[4]);
+    }
 
     /// Advances the handshake with the bytes in: Ok when it is done, WantRead for more.
     Result handshake()
@@ -319,17 +329,19 @@ public:
             SecBuffer input[3];
             input[0] = {ULONG(in_.size()), SECBUFFER_TOKEN, in_.empty() ? nullptr : in_.data()};
             input[1] = {0, SECBUFFER_EMPTY, nullptr};
-            // ALPN in the first call: http/1.1.
-            unsigned char alpn[sizeof(SEC_APPLICATION_PROTOCOLS) + 16] = {};
+            // ALPN in the first call: h2 when the context offers it, then http/1.1.
+            unsigned char alpn[sizeof(SEC_APPLICATION_PROTOCOLS) + 32] = {};
             ULONG inputs = 2;
             if (!haveContext_) {
                 auto* protocols = reinterpret_cast<SEC_APPLICATION_PROTOCOLS*>(alpn);
                 SEC_APPLICATION_PROTOCOL_LIST& list = protocols->ProtocolLists[0];
                 list.ProtoNegoExt = SecApplicationProtocolNegotiationExt_ALPN;
-                static const unsigned char kHttp11[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
-                list.ProtocolListSize = sizeof kHttp11;
-                std::memcpy(list.ProtocolList, kHttp11, sizeof kHttp11);
-                protocols->ProtocolListsSize = ULONG(offsetof(SEC_APPLICATION_PROTOCOL_LIST, ProtocolList) + sizeof kHttp11);
+                static const unsigned char kHttp2AndHttp11[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+                const unsigned char* names = context_->http2 ? kHttp2AndHttp11 : kHttp2AndHttp11 + 3;
+                const unsigned short namesSize = context_->http2 ? sizeof kHttp2AndHttp11 : sizeof kHttp2AndHttp11 - 3;
+                list.ProtocolListSize = namesSize;
+                std::memcpy(list.ProtocolList, names, namesSize);
+                protocols->ProtocolListsSize = ULONG(offsetof(SEC_APPLICATION_PROTOCOL_LIST, ProtocolList) + namesSize);
                 const ULONG alpnSize = ULONG(offsetof(SEC_APPLICATION_PROTOCOLS, ProtocolLists) + protocols->ProtocolListsSize);
                 if (context_->server || in_.empty()) {
                     // The first client call has no token: the protocols are its only input.
@@ -377,6 +389,10 @@ public:
                     return Ok;
                 if (QueryContextAttributesW(&context, SECPKG_ATTR_STREAM_SIZES, &sizes_) != SEC_E_OK)
                     return Error;
+                SecPkgContext_ApplicationProtocol chosen{};
+                if (QueryContextAttributesW(&context, SECPKG_ATTR_APPLICATION_PROTOCOL, &chosen) == SEC_E_OK &&
+                    chosen.ProtoNegoStatus == SecApplicationProtocolNegotiationStatus_Success)
+                    protocol_.assign(reinterpret_cast<const char*>(chosen.ProtocolId), chosen.ProtocolIdSize);
                 if (!context_->server && context_->verifyPeer && !verifyPeer())
                     return Error;
                 open_ = true;
@@ -555,6 +571,7 @@ private:
     std::vector<unsigned char> plain_;  ///< plain text not read yet, from plainAt_
     size_t plainAt_ = 0;
     std::string verifyError_;
+    std::string protocol_;
 };
 
 TlsContext makeTlsContextFromPem(const std::string& certificatePem, const std::string& privateKeyPem, const std::string& passphrase)
@@ -648,18 +665,22 @@ TlsContext makeTlsContext(const std::string& certificate, const std::string& pri
     return makeTlsContextFromPem(read(certificate), read(privateKey), std::string());
 }
 
-// The SChannel build negotiates http/1.1 only: HTTP/2 there is h2c, by prior knowledge.
-void offerHttp2(const TlsContext&) {}
+void offerHttp2(const TlsContext& context)
+{
+    if (context)
+        context->http2 = true;
+}
 
 std::string_view TlsStream::selectedProtocol() const
 {
-    return {};
+    return ssl_ ? std::string_view(ssl_->protocol()) : std::string_view();
 }
 
-TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool)
+TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool http2)
 {
     auto context = std::make_shared<SchannelContext>();
     context->verifyPeer = verifyPeer;
+    context->http2 = http2;
     if (verifyPeer && !caFile.empty()) {
         // Only the roots of the file are trusted: a chain engine with them as its exclusive roots.
         std::ifstream in(widen(caFile), std::ios::binary);
@@ -951,6 +972,23 @@ void TlsStream::close()
         finishClose();
     }
 }
+
+TlsClientSession::TlsClientSession(const TlsContext& context, const std::string& serverName)
+    : session_(std::make_unique<SchannelSession>(context, serverName))
+{
+}
+TlsClientSession::~TlsClientSession() = default;
+TlsClientSession::Result TlsClientSession::handshake() { return Result(session_->handshake()); }
+TlsClientSession::Result TlsClientSession::read(unsigned char* buffer, size_t capacity, size_t& got)
+{
+    return Result(session_->read(buffer, capacity, got));
+}
+size_t TlsClientSession::write(const unsigned char* data, size_t size) { return session_->write(data, size); }
+void TlsClientSession::shutdown() { session_->shutdown(); }
+void TlsClientSession::putInput(const unsigned char* data, size_t size) { session_->putInput(data, size); }
+std::vector<unsigned char>& TlsClientSession::output() { return session_->output(); }
+bool TlsClientSession::pending() const { return session_->pending(); }
+const std::string& TlsClientSession::verifyError() const { return session_->verifyError(); }
 
 }  // namespace http::internal
 

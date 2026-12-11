@@ -126,7 +126,7 @@ block returns to its pool once written.
 and `receive(deadline, pingEvery)`, which answers the server's pings, reassembles fragments, pings on silence and returns
 an 8-aligned view of the next message. A warm connection allocates nothing per message. `wss://` works in a
 build with `HTTP_WITH_SSL`: the certificate chain and the host name (or IP) are verified against `caFile` or the system's
-roots (`insecureSkipVerify` is for tests); without it `connect` throws `WebSocketError::Kind::Tls`. The Windows SChannel build (`HTTP_TLS_SCHANNEL`) has no `wss://`.
+roots (`insecureSkipVerify` is for tests); without it `connect` throws `WebSocketError::Kind::Tls`. The Windows SChannel build (`HTTP_TLS_SCHANNEL`) has `wss://` too.
 
 ## HTTP/2
 
@@ -135,8 +135,7 @@ third-party dependency.
 
 The server:
 
-- Uses h2 on a TLS connection when the client selects it in ALPN. This needs the OpenSSL build. The SChannel build
-  offers only HTTP/1.1.
+- Uses h2 on a TLS connection when the client selects it in ALPN. This works with OpenSSL and with SChannel.
 - Uses h2c on the plain port when the first bytes are the HTTP/2 connection preface ("prior knowledge"). HTTP/1.1
   requests on the same port work as before. The server does not accept `Upgrade: h2c`.
 - Sends each request to the same routes, handlers and static files as HTTP/1.1. Deferred handlers and stream routes
@@ -336,8 +335,8 @@ cmake --build build -j
 
 On Windows, `-DHTTP_TLS_SCHANNEL=ON` (with `HTTP_WITH_SSL=ON`) puts TLS on
 SChannel, the system's own, instead of OpenSSL, so there is no OpenSSL to
-install. The server, `http::Client` and `TlsStream` use it; the blocking
-`WebSocketClient` then has no `wss://`. SChannel uses a server's key in
+install. The server, `http::Client`, `TlsStream` and the blocking
+`WebSocketClient` use it, with h2 by ALPN. SChannel uses a server's key in
 another process (LSASS), so the key goes into the user's key store while its
 context lives and is deleted after.
 
@@ -390,8 +389,9 @@ build/http_example_client --http2 -k -n 50 https://127.0.0.1:8081/later   # HTTP
 
 ## Tests
 
-On Windows, `ctest` passes without TLS, with OpenSSL and with SChannel (2026-12-02). The SChannel build has only the TLS duplex
-test, because the other TLS tests use OpenSSL themselves. The socket tests take their
+On Windows, `ctest` passes without TLS, with OpenSSL and with SChannel (2026-12-02). The SChannel build runs all TLS tests
+except `http_tls_stream`, which uses OpenSSL as its client (2026-12-11). `tests/tls_pki.hpp` makes the test certificates
+with CNG there. The socket tests take their
 POSIX headers from `tests/windows`. Some checks do not run there: file modes, running out of descriptors, and symbolic
 links without Developer Mode. On Windows, a client that sends before an over-capacity rejection can get a reset instead
 of the 503.

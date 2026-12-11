@@ -185,13 +185,13 @@ void handshakeRefusals()
         WebSocketClient w;
         w.connect("wss://127.0.0.1:1/");
     } catch (const WebSocketError& e) {
-#if defined(HTTP_WITH_SSL) && !defined(HTTP_TLS_SCHANNEL)  // the SChannel build has no wss://
+#if defined(HTTP_WITH_SSL)
         tls = e.kind() == WebSocketError::Kind::Connect;  // TLS is supported; nothing listens on port 1
 #else
         tls = e.kind() == WebSocketError::Kind::Tls;
 #endif
     }
-    expect(tls, "wss is refused: Tls without OpenSSL, Connect with it");
+    expect(tls, "wss is refused: Tls without TLS support, Connect with it");
 }
 
 void timeoutsAndPings()
