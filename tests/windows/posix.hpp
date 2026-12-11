@@ -110,6 +110,27 @@ inline unsigned sleep(unsigned seconds)
 }
 inline int poll(WSAPOLLFD* fds, nfds_t count, int timeoutMs) { return ::WSAPoll(fds, count, timeoutMs); }
 
+// The CPU time of this process (RUSAGE_SELF only), from GetProcessTimes.
+#define RUSAGE_SELF 0
+struct rusage
+{
+    timeval ru_utime;
+    timeval ru_stime;
+};
+inline int getrusage(int, rusage* usage)
+{
+    FILETIME created, exited, kernel, user;
+    if (!::GetProcessTimes(::GetCurrentProcess(), &created, &exited, &kernel, &user))
+        return -1;
+    const auto toTimeval = [](const FILETIME& f) {  // 100-nanosecond ticks
+        const unsigned long long ticks = (static_cast<unsigned long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime;
+        return timeval{static_cast<long>(ticks / 10000000), static_cast<long>(ticks % 10000000 / 10)};
+    };
+    usage->ru_utime = toTimeval(user);
+    usage->ru_stime = toTimeval(kernel);
+    return 0;
+}
+
 // Winsock takes `const char*` where POSIX takes `const void*`, and SO_RCVTIMEO is a count of milliseconds, not a timeval.
 inline int setsockopt(int s, int level, int name, const void* value, socklen_t length)
 {
