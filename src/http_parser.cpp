@@ -102,11 +102,6 @@ struct ValueTable
 };
 constexpr ValueTable kValueTable{};
 
-inline bool tokenCharacter(unsigned char value)
-{
-    return kTokenTable.table[value];
-}
-
 // std::all_of with a function pointer is an indirect call per byte; this
 // inlines to a table lookup.
 inline bool allTokenCharacters(std::string_view s)

@@ -252,7 +252,7 @@ std::string allowedHeaderNames(std::string_view requested, const std::vector<std
 // in the buffer, one response, one send(). Only the input already in hand is
 // answered in a batch; the Session never waits for more to arrive.
 // ---------------------------------------------------------------------
-class alignas(64) Session : private internal::H2ServerHost
+class alignas(64) Session final : private internal::H2ServerHost
 {
 public:
     Session(Server& server, IoLoop& loop, size_t loopIndex)
