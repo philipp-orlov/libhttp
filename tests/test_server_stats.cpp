@@ -52,8 +52,12 @@ int main()
         rejectedSeen = server.stats().reactorTasksRejected;
         context.text("done");
     });
+    // The reactor's own tasks (an accept, a drain) share its two slots: the failing task may find
+    // them full, and is posted again on the next request until the queue takes it.
+    std::atomic<bool> throwPosted{false};
     server.onGet("/throw", [&](http::HttpContext& context) {
-        context.loop().tryPost([] { throw std::runtime_error("task failed"); });
+        if (context.loop().tryPost([] { throw std::runtime_error("task failed"); }))
+            throwPosted = true;
         context.text("posted");
     });
     auto serving = std::async(std::launch::async, [&] { server.run(); });
@@ -65,7 +69,12 @@ int main()
     expect(depthSeen == 2, 3, "queue depth reported");
     expect(rejectedSeen == 4, 4, "rejected reactor tasks counted");
 
-    roundTrip(config.port, "GET /throw HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    for (int attempt = 0; attempt < 50 && !throwPosted; ++attempt) {
+        if (attempt)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        roundTrip(config.port, "GET /throw HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    }
+    expect(throwPosted, 10, "failing reactor task posted");
     for (int wait = 0; wait < 100 && server.stats().reactorTasksFailed == 0; ++wait)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
