@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <new>
 #include <thread>
 
@@ -59,7 +60,13 @@ struct EchoServer
     http::ServerConfig config;
     std::unique_ptr<http::Server> server;
     std::future<void> serving;
+    std::mutex socketsMutex;  ///< the server's thread adds to `sockets`, this one lets go of them
     std::vector<std::shared_ptr<http::WebSocketConnection>> sockets;
+    void keep(std::shared_ptr<http::WebSocketConnection> c)
+    {
+        std::lock_guard<std::mutex> lock(socketsMutex);
+        sockets.push_back(std::move(c));
+    }
     EchoServer(std::function<void(http::Server&, EchoServer&)> setup = {})
     {
         config.host = "127.0.0.1";
@@ -79,7 +86,7 @@ struct EchoServer
                 else
                     raw->send(data, binary);
             });
-            sockets.push_back(c);
+            keep(c);
         });
         http::WebSocketRouteOptions guarded;
         guarded.subprotocols = {"proto.v1"};
@@ -89,13 +96,18 @@ struct EchoServer
             decision.status = auth == "Bearer ok" ? 101 : (auth.empty() ? 401 : 403);
             return decision;
         };
-        server->onWebSocket("/guarded", [this](std::shared_ptr<http::WebSocketConnection> c) { sockets.push_back(c); }, guarded);
+        server->onWebSocket("/guarded", [this](std::shared_ptr<http::WebSocketConnection> c) { keep(std::move(c)); }, guarded);
         serving = std::async(std::launch::async, [this] { server->run(); });
         ::close(connectTo(config.port));  // wait until it listens
     }
     ~EchoServer()
     {
-        sockets.clear();
+        std::vector<std::shared_ptr<http::WebSocketConnection>> doomed;
+        {
+            std::lock_guard<std::mutex> lock(socketsMutex);
+            doomed.swap(sockets);
+        }
+        doomed.clear();  // (outside the lock: a connection's end may run what the server's thread waits on)
         server->stop();
         serving.get();
     }

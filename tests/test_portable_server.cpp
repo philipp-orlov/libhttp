@@ -242,8 +242,9 @@ void requestsOnOneConnectionAndPipelined()
 
 void largeBodiesBothWays()
 {
-    Fixture f(2);
+    // Before the fixture, which is destroyed (the server stopped, its threads joined) before what the handlers read.
     const std::string big = pattern(3 * 1024 * 1024 + 123, 1);
+    Fixture f(2);
     f.server->onGet("/big", [&](http::HttpContext& context) { context.text(big); });
     f.server->onGet("/pooled", [&](http::HttpContext& context) {
         http::Buffer block(f.server->bufferPool(), big.size());

@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <vector>
 
 using namespace testsupport;
@@ -97,7 +98,23 @@ struct Fixture
     http::ServerConfig config;
     std::unique_ptr<http::Server> server;
     std::future<void> serving;
+    std::mutex socketsMutex;  ///< the server's thread adds to `sockets`; a test's thread lets go of them while it runs
     std::vector<std::shared_ptr<http::WebSocketConnection>> sockets;
+
+    void keep(std::shared_ptr<http::WebSocketConnection> c)
+    {
+        std::lock_guard<std::mutex> lock(socketsMutex);
+        sockets.push_back(std::move(c));
+    }
+    void release()
+    {
+        std::vector<std::shared_ptr<http::WebSocketConnection>> doomed;
+        {
+            std::lock_guard<std::mutex> lock(socketsMutex);
+            doomed.swap(sockets);
+        }
+        // (outside the lock: a connection's end may run what the server's thread waits on)
+    }
 
     Fixture()
     {
@@ -127,7 +144,7 @@ void subprotocols()
     f.server = std::make_unique<http::Server>(f.config);
     http::WebSocketRouteOptions options;
     options.subprotocols = {"libsql.v1", "other.v2"};
-    f.server->onWebSocket("/db", [&](std::shared_ptr<http::WebSocketConnection> c) { f.sockets.push_back(c); }, options);
+    f.server->onWebSocket("/db", [&](std::shared_ptr<http::WebSocketConnection> c) { f.keep(c); }, options);
     f.start();
 
     int a = connectTo(f.config.port);
@@ -166,7 +183,7 @@ void acceptHook()
     f.server->onWebSocket("/db/{tenant}", [&](std::shared_ptr<http::WebSocketConnection> c) {
         auto data = std::static_pointer_cast<std::string>(c->userData());
         seen.set_value(data ? *data : "(null)");
-        f.sockets.push_back(c);
+        f.keep(c);
     }, options);
     f.start();
 
@@ -197,7 +214,7 @@ void acceptHookPassesOn()
             decision.status = 0;
         return decision;
     };
-    f.server->onWebSocket("/live", [&](std::shared_ptr<http::WebSocketConnection> c) { f.sockets.push_back(c); }, options);
+    f.server->onWebSocket("/live", [&](std::shared_ptr<http::WebSocketConnection> c) { f.keep(c); }, options);
     f.server->onGet("/live", [](http::HttpContext& c) { c.status(426).text("plain route"); });
     // Any other path: the fallback, which passes everything on; onRequest answers.
     http::WebSocketRouteOptions passOn;
@@ -206,7 +223,7 @@ void acceptHookPassesOn()
         decision.status = 0;
         return decision;
     };
-    f.server->onWebSocketFallback([&](std::shared_ptr<http::WebSocketConnection> c) { f.sockets.push_back(c); }, passOn);
+    f.server->onWebSocketFallback([&](std::shared_ptr<http::WebSocketConnection> c) { f.keep(c); }, passOn);
     f.server->onRequest([](http::HttpContext& c, std::function<void()> done) {
         c.status(418).text("fallback");
         done();
@@ -236,7 +253,7 @@ void perRouteLimits()
         f.server->onWebSocket(path, [&](std::shared_ptr<http::WebSocketConnection> c) {
             http::WebSocketConnection* raw = c.get();
             c->onMessage([raw](std::string_view data, bool) { raw->send(std::string_view("ok:") , false); (void)data; });
-            f.sockets.push_back(c);
+            f.keep(c);
         }, options);
     }
     f.start();
@@ -298,7 +315,7 @@ void pooledSend()
                     raw->send("small " + std::to_string(i), false);  // copied frames keep their place
             }
         });
-        f.sockets.push_back(c);
+        f.keep(c);
     });
     f.start();
 
@@ -325,7 +342,7 @@ void pooledSend()
         }
     }
     ::close(client);
-    f.sockets.clear();
+    f.release();
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     const auto after = f.server->bufferPool().stats();
     expect(after.outstandingBlocks <= before.outstandingBlocks + 4, "blocks went back to the pool");
@@ -346,7 +363,7 @@ void queueLimitCountsPooledFrames()
                 raw->send(std::move(frame), true);
             }
         });
-        f.sockets.push_back(c);
+        f.keep(c);
     });
     f.start();
     int client = connectTo(f.config.port);
