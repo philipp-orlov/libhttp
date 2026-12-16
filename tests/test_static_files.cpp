@@ -18,13 +18,13 @@ struct Result
     http::HttpResponse response;
 };
 
-// Runs one GET through a handler; not handled means it declined (-> 404).
+// Runs one request (a GET unless told otherwise) through a handler; not handled means it declined (-> 404).
 Result run(const http::StaticFileHandler& handler, const char* path,
-           const std::string& ifNoneMatch = {})
+           const std::string& ifNoneMatch = {}, http::HttpMethod method = http::HttpMethod::Get)
 {
     // Headers are views into the request's own head copy.
     http::HttpRequest request;
-    request.method = http::HttpMethod::Get;
+    request.method = method;
     request.path = path;
     if (!ifNoneMatch.empty()) {
         request.head = ifNoneMatch;
@@ -137,6 +137,36 @@ int main()
 
     if (run(small, "/note.txt", "\"other\"").response.status != 200)
         return 10;
+
+    // The limit answers every method alike: below it and at it a GET, a HEAD and a conditional request all
+    // succeed; above it every one of them is refused, so a HEAD or a 304 never promises what a GET refuses.
+    const std::string bigTag(run(files, "/big.bin").response.headers.get("ETag"));
+    if (bigTag.empty())
+        return 12;
+    for (const size_t limit : {size_t{2001}, size_t{2000}, size_t{1999}}) {
+        http::StaticFileHandler::Options bounded;
+        bounded.maxBytes = limit;
+        http::StaticFileHandler handler("/", publicDirectory, bounded);
+        const bool fits = limit >= 2000;
+        const Result get = run(handler, "/big.bin");
+        const Result head = run(handler, "/big.bin", {}, http::HttpMethod::Head);
+        const Result conditionalGet = run(handler, "/big.bin", bigTag);
+        const Result conditionalHead = run(handler, "/big.bin", bigTag, http::HttpMethod::Head);
+        if (!get.handled || !head.handled || !conditionalGet.handled || !conditionalHead.handled)
+            return 13;
+        if (fits) {
+            if (get.response.status != 200 || get.response.body.size() != 2000 ||
+                head.response.status != 200 || !head.response.body.empty() ||
+                head.response.headers.get("Content-Length") != "2000" ||
+                conditionalGet.response.status != 304 || conditionalHead.response.status != 304)
+                return 14;
+        } else {
+            for (const Result* refused : {&get, &head, &conditionalGet, &conditionalHead})
+                if (refused->response.status != 413 ||
+                    !refused->response.headers.get("ETag").empty())
+                    return 15;
+        }
+    }
 
     // Same-origin active content is sandboxed.
     if (run(small, "/logo.svg").response.headers.get("Content-Security-Policy").find("sandbox") ==

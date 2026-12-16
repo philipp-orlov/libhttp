@@ -400,36 +400,42 @@ bool StaticFileHandler::tryHandle(HttpContext& context) const
     if (!fs::is_regular_file(canonicalFile, ec) || ec)
         return false;
 
-    auto fileSize = fs::file_size(canonicalFile, ec);
+    const uint64_t fileBytes = fs::file_size(canonicalFile, ec);
     if (ec)
         return false;  // gone between the two looks
-    auto mtime = fs::last_write_time(canonicalFile, ec);
-    std::string etag = makeEtag(static_cast<uint64_t>(fileSize),
-                                static_cast<int64_t>(mtime.time_since_epoch().count()), 0);
 
-    if (etagMatches(context.request().headers.get("If-None-Match"), etag)) {
-        context.status(304);
-        context.response().setHeader("ETag", etag);
-        applyFileHeaders(context, relative, options_);
+    // The limit is checked before anything that answers with success: a HEAD, a 304 or the headers of a 200 must
+    // not promise a file that a GET of the same path refuses.
+    if (fileBytes > options_.maxBytes) {
+        context.status(413).text("Static file exceeds the configured service limit");
         return true;
     }
+    const size_t fileSize = static_cast<size_t>(fileBytes);
+    const auto mtime = fs::last_write_time(canonicalFile, ec);
+    if (ec)
+        return false;
+    const std::string etag =
+        makeEtag(fileBytes, static_cast<int64_t>(mtime.time_since_epoch().count()), 0);
 
+    context.response().setHeader("ETag", etag);
+    applyFileHeaders(context, relative, options_);
+    if (etagMatches(request.headers.get("If-None-Match"), etag)) {
+        context.status(304);
+        return true;
+    }
     context.status(200);
     context.response().setHeader("Content-Type",
                                  std::string(mimeTypeForExtension(canonicalFile.string())));
-    context.response().setHeader("ETag", etag);
-    applyFileHeaders(context, relative, options_);
-    if (request.method == HttpMethod::Head) {
-        context.response().setHeader("Content-Length", std::to_string(fileSize));
-    } else {
-        if (fileSize > options_.maxBytes) {
-            context.status(413).text("Static file too large");
-            return true;
-        }
-        std::ifstream file(canonicalFile, std::ios::binary);
-        context.response().body.resize(static_cast<size_t>(fileSize));
-        if (!file.read(context.response().body.data(), static_cast<std::streamsize>(fileSize)))
-            context.status(500).text("Internal Server Error");
+    context.response().setHeader("Content-Length", std::to_string(fileSize));
+    if (request.method == HttpMethod::Head)
+        return true;
+
+    std::ifstream file(canonicalFile, std::ios::binary);
+    auto& body = context.response().body;
+    body.resize(fileSize);
+    if (!file.read(body.data(), static_cast<std::streamsize>(fileSize))) {
+        context.status(500).text("Static file changed during read");
+        context.response().setHeader("Content-Length", std::to_string(body.size()));
     }
     return true;
 #endif
