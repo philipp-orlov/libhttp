@@ -174,6 +174,35 @@ TEST(oneLookupServesManyConnections)
     server.detach();
 }
 
+TEST(hostAddressesTakeThePlaceOfTheResolver)
+{
+    // A name of ClientOptions::hostAddresses connects to its address, with no lookup; the Host header keeps the name.
+    net::IoLoop loop;
+    http::ServerConfig config;
+    config.host = "127.0.0.1";
+    config.port = 0;
+    http::Server server(config);
+    server.onGet("/host", [](http::HttpContext& c) { c.text(std::string(c.request().headers.get("host"))); });
+    server.attach(loop);
+    http::ClientOptions options;
+    options.hostAddresses = {{"web-platform.test", "127.0.0.1"}};
+    http::Client client(loop, options);
+    Result res;
+    http::ClientRequest r;
+    r.host = "WWW1.web-platform.test";  // (a subdomain: not in the list)
+    r.port = server.boundPort();
+    r.target = "/host";
+    Result other;
+    client.request(r, collect(other));
+    r.host = "Web-Platform.test";
+    client.request(r, collect(res));
+    runUntil(loop, [&] { return res.done && other.done; });
+    CHECK_EQ(res.status, 200);
+    CHECK_EQ(res.body, "Web-Platform.test:" + std::to_string(server.boundPort()));
+    CHECK_EQ(other.status, 0);  // (the resolver does not know the name)
+    server.detach();
+}
+
 TEST(chunkedAndUntilCloseBodies)
 {
     net::IoLoop loop;

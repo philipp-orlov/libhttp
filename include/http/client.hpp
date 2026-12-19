@@ -49,6 +49,9 @@ struct ClientOptions
     bool http2PriorKnowledge = false;
     bool verifyPeer = true;  ///< https: check the server's certificate and name
     std::string caFile;      ///< https: a PEM bundle of trusted roots; empty for the system's
+    /// Names with a fixed numeric address, in place of the resolver (as /etc/hosts, for tests): a name (any case, no
+    /// subdomains) and its address. TLS still checks the certificate against the name.
+    std::vector<std::pair<std::string, std::string>> hostAddresses;
 };
 
 struct ClientRequest

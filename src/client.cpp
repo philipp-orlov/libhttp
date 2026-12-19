@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -281,7 +282,14 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
 
     void resolve(const std::shared_ptr<Exchange>& e)
     {
-        const std::string host = e->request.host;
+        std::string host = e->request.host;
+        for (const auto& [name, address] : options.hostAddresses)
+            if (name.size() == host.size() && std::equal(name.begin(), name.end(), host.begin(), [](char a, char b) {
+                    return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+                })) {
+                host = address;
+                break;
+            }
         const std::uint16_t port = e->request.port;
         sockaddr_storage address{};
         socklen_t length = 0;
