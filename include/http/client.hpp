@@ -64,11 +64,19 @@ struct ClientRequest
     bool keepAlive = true;
 };
 
+/// https: what the connection's TLS layer tells about it.
+struct ClientTlsInfo
+{
+    std::string version;  ///< the TLS version ("TLSv1.3")
+    std::string issuer;   ///< who issued the server's certificate: its organization, or else its common name
+};
+
 struct ClientResponseHead
 {
     int status = 0;
     std::string reason;
     std::vector<std::pair<std::string, std::string>> headers;
+    ClientTlsInfo tlsInfo;  ///< https; empty for http (and on SChannel, which does not fill it yet)
 };
 
 struct ClientHandlers

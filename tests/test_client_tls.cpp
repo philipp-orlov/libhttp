@@ -25,12 +25,16 @@ struct Result
     int error = 0;
     std::string message;
     bool done = false;
+    http::ClientTlsInfo tls;
 };
 
 http::ClientHandlers collect(Result& r)
 {
     http::ClientHandlers h;
-    h.onHead = [&r](http::ClientResponseHead&& head) { r.status = head.status; };
+    h.onHead = [&r](http::ClientResponseHead&& head) {
+        r.status = head.status;
+        r.tls = head.tlsInfo;
+    };
     h.onBody = [&r](std::string_view b) { r.body.append(b); };
     h.onEnd = [&r] { r.done = true; };
     h.onError = [&r](int code, std::string message) {
@@ -120,6 +124,8 @@ TEST(httpsWithATrustedCertificate)
     Result a = s.get(client, "localhost");
     CHECK_EQ(a.status, 200);
     CHECK_EQ(a.body, std::string("hello over tls"));
+    CHECK(a.tls.version.rfind("TLSv1.", 0) == 0);  // the TLS version, and the issuer of the server's certificate
+    CHECK_EQ(a.tls.issuer, std::string("localhost"));
     Result b = s.get(client, "localhost", "/echo", std::string(300000, 'q'));
     CHECK_EQ(b.status, 200);
     CHECK_EQ(b.body.size(), std::size_t(300000));

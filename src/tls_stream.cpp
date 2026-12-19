@@ -185,6 +185,28 @@ TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool
     return context;
 }
 
+std::string TlsStream::tlsVersion() const { return ssl_ ? std::string(SSL_get_version(ssl_.get())) : std::string(); }
+
+std::string TlsStream::peerIssuer() const
+{
+    if (!ssl_)
+        return {};
+    X509* peer = SSL_get0_peer_certificate(ssl_.get());
+    if (!peer)
+        return {};
+    X509_NAME* name = X509_get_issuer_name(peer);
+    for (int nid : {NID_organizationName, NID_commonName}) {
+        const int at = X509_NAME_get_index_by_NID(name, nid, -1);
+        unsigned char* text = nullptr;
+        if (at < 0 || ASN1_STRING_to_UTF8(&text, X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, at))) < 0)
+            continue;
+        std::string out(reinterpret_cast<const char*>(text));
+        OPENSSL_free(text);
+        return out;
+    }
+    return {};
+}
+
 std::string TlsStream::verifyError() const
 {
     if (!ssl_)
@@ -555,6 +577,8 @@ TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext
 {}
 
 std::string TlsStream::verifyError() const { return {}; }
+std::string TlsStream::tlsVersion() const { return {}; }
+std::string TlsStream::peerIssuer() const { return {}; }
 
 TlsStream::~TlsStream()
 {

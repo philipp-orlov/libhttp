@@ -709,6 +709,9 @@ std::string TlsStream::verifyError() const
     return ssl_ ? ssl_->verifyError() : std::string();
 }
 
+std::string TlsStream::tlsVersion() const { return {}; }
+std::string TlsStream::peerIssuer() const { return {}; }
+
 TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context, const std::string& serverName)
     : connection_(std::move(connection))
 {

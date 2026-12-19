@@ -97,6 +97,10 @@ public:
     std::string_view selectedProtocol() const;
     /// Why the peer's certificate was refused, or empty: for the error of a client whose handshake failed.
     std::string verifyError() const;
+    /// Once the handshake is done: the TLS version ("TLSv1.3"), and the organization (or else the common name) of the
+    /// issuer of the peer's certificate. Empty on SChannel.
+    std::string tlsVersion() const;
+    std::string peerIssuer() const;
 
 private:
 #ifdef HTTP_WITH_SSL
