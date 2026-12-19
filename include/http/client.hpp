@@ -52,6 +52,11 @@ struct ClientOptions
     /// Names with a fixed numeric address, in place of the resolver (as /etc/hosts, for tests): a name (any case, no
     /// subdomains) and its address. TLS still checks the certificate against the name.
     std::vector<std::pair<std::string, std::string>> hostAddresses;
+    /// A resolver in place of the system's (DNS over HTTPS, say): called on the loop's thread with a name (not one of
+    /// hostAddresses, not numeric); call `done` once, from any thread, with 0 and a numeric address, or with an
+    /// errno-style code and a message. One call serves every connection that waits for the name; the answer is used
+    /// again for dnsTtl. Null: the system's resolver.
+    std::function<void(const std::string& host, std::function<void(int error, std::string address)> done)> resolve;
 };
 
 struct ClientRequest

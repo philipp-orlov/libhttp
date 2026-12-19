@@ -311,35 +311,57 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         if (waiters.size() > 1)
             return;
         ++lookups;
+        std::weak_ptr<Impl> weak = shared_from_this();
+        if (options.resolve) {
+            // The resolver of the application: its answer comes to the loop.
+            options.resolve(host, [weak, key, port, &loop = this->loop](int error, std::string answer) {
+                loop.post([weak, key, port, error, answer = std::move(answer)] {
+                    auto self = weak.lock();
+                    if (!self)
+                        return;
+                    sockaddr_storage address{};
+                    socklen_t length = 0;
+                    if (error == 0 && !net::numericAddress(answer, port, address, length))
+                        self->resolved(key, false, "Unable to resolve the host: not an address: " + answer, address, length);
+                    else
+                        self->resolved(key, error == 0, "Unable to resolve the host: " + answer, address, length);
+                });
+            });
+            return;
+        }
         if (!resolver)
             resolver = std::make_unique<ThreadPool>(options.resolverThreads ? options.resolverThreads : 1, 1024);
-        std::weak_ptr<Impl> weak = shared_from_this();
         resolver->enqueue([weak, host, port, key, &loop = this->loop] {
             sockaddr_storage address{};
             socklen_t length = 0;
             const int rc = net::resolveAddress(host, port, address, length);
             loop.post([weak, key, rc, address, length] {
-                auto self = weak.lock();
-                if (!self)
-                    return;
-                const auto w = self->resolving.find(key);
-                if (w == self->resolving.end())
-                    return;
-                const std::vector<std::uint64_t> ids = std::move(w->second);
-                self->resolving.erase(w);
-                if (rc == 0 && self->options.dnsTtl.count() > 0)
-                    self->dns[key] = Resolved{address, length, std::chrono::steady_clock::now() + self->options.dnsTtl};
-                for (const std::uint64_t id : ids) {
-                    const auto it = self->exchanges.find(id);
-                    if (it == self->exchanges.end())
-                        continue;  // canceled meanwhile
-                    if (rc != 0)
-                        self->fail(id, EHOSTUNREACH, std::string("Unable to resolve the host: ") + ::gai_strerror(rc), false);
-                    else
-                        self->connectTo(it->second, address, length);
-                }
+                if (auto self = weak.lock())
+                    self->resolved(key, rc == 0, rc ? std::string("Unable to resolve the host: ") + ::gai_strerror(rc) : std::string(), address,
+                                   length);
             });
         });
+    }
+
+    /// The answer for `key` (name:port): connect each exchange that waits for it, or fail it.
+    void resolved(const std::string& key, bool ok, const std::string& message, const sockaddr_storage& address, socklen_t length)
+    {
+        const auto w = resolving.find(key);
+        if (w == resolving.end())
+            return;
+        const std::vector<std::uint64_t> ids = std::move(w->second);
+        resolving.erase(w);
+        if (ok && options.dnsTtl.count() > 0)
+            dns[key] = Resolved{address, length, std::chrono::steady_clock::now() + options.dnsTtl};
+        for (const std::uint64_t id : ids) {
+            const auto it = exchanges.find(id);
+            if (it == exchanges.end())
+                continue;  // canceled meanwhile
+            if (!ok)
+                fail(id, EHOSTUNREACH, message, false);
+            else
+                connectTo(it->second, address, length);
+        }
     }
 
     void connectTo(const std::shared_ptr<Exchange>& e, const sockaddr_storage& address, socklen_t length)

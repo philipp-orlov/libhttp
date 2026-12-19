@@ -59,6 +59,7 @@ set(HTTP_SOURCES
     src/server.cpp
 )
 list(APPEND HTTP_SOURCES src/client.cpp)  # on libnet's TcpConnect and TcpConnection
+list(APPEND HTTP_SOURCES src/dns.cpp)
 
 # libcore supplies libbase (base64, UTF-8, SHA-1) and libjson: the git submodule in deps/ by default, ignored when the
 # including project already provides the targets.
@@ -249,6 +250,11 @@ if(HTTP_BUILD_TESTS AND BUILD_TESTING)
     if(WIN32)
         target_link_libraries(http_soak_portable PRIVATE psapi)
     endif()
+
+    add_executable(http_test_dns tests/test_dns.cpp)
+    target_link_libraries(http_test_dns PRIVATE http)
+    target_include_directories(http_test_dns PRIVATE ${HTTP_LIBCORE_DIR}/libbase/tests)
+    add_test(NAME http_dns COMMAND http_test_dns)
 
     add_executable(http_test_client tests/test_client.cpp)
     target_link_libraries(http_test_client PRIVATE http)

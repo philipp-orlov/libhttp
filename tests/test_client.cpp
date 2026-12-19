@@ -203,6 +203,53 @@ TEST(hostAddressesTakeThePlaceOfTheResolver)
     server.detach();
 }
 
+TEST(resolveTakesThePlaceOfTheResolver)
+{
+    // ClientOptions::resolve answers the names (from any thread); a failure fails the request; an answer is used again
+    // for dnsTtl; hostAddresses and numeric addresses do not ask it.
+    net::IoLoop loop;
+    http::ServerConfig config;
+    config.host = "127.0.0.1";
+    config.port = 0;
+    http::Server server(config);
+    server.onGet("/host", [](http::HttpContext& c) { c.text(std::string(c.request().headers.get("host"))); });
+    server.attach(loop);
+    std::vector<std::string> asked;
+    http::ClientOptions options;
+    options.hostAddresses = {{"fixed.test", "127.0.0.1"}};
+    options.resolve = [&asked](const std::string& host, std::function<void(int, std::string)> done) {
+        asked.push_back(host);
+        if (host == "good.test")
+            std::thread([done] { done(0, "127.0.0.1"); }).detach();
+        else
+            done(EHOSTUNREACH, "no such name");
+    };
+    http::Client client(loop, options);
+    http::ClientRequest r;
+    r.port = server.boundPort();
+    r.target = "/host";
+    Result good, again, bad, fixed, numeric;
+    r.host = "good.test";
+    client.request(r, collect(good));
+    runUntil(loop, [&] { return good.done; });
+    client.request(r, collect(again));
+    r.host = "bad.test";
+    client.request(r, collect(bad));
+    r.host = "fixed.test";
+    client.request(r, collect(fixed));
+    r.host = "127.0.0.1";
+    client.request(r, collect(numeric));
+    runUntil(loop, [&] { return again.done && bad.done && fixed.done && numeric.done; });
+    CHECK_EQ(good.status, 200);
+    CHECK_EQ(good.body, "good.test:" + std::to_string(server.boundPort()));
+    CHECK_EQ(again.status, 200);
+    CHECK_EQ(bad.error, EHOSTUNREACH);
+    CHECK_EQ(fixed.status, 200);
+    CHECK_EQ(numeric.status, 200);
+    CHECK_EQ(asked.size(), std::size_t(2));  // good.test once, bad.test
+    server.detach();
+}
+
 TEST(chunkedAndUntilCloseBodies)
 {
     net::IoLoop loop;
