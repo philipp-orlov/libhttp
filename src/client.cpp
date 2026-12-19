@@ -581,7 +581,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             // The views above point into the head: it goes only now.
             e->in.erase(0, end + 4);
             e->stage = Exchange::Stage::Body;
-            fillTlsInfo(head, *e);
+            fillTlsInfo(head, e->conn);
             if (e->handlers.onHead)
                 e->handlers.onHead(std::move(head));
             if (exchanges.find(id) == exchanges.end())
@@ -1031,10 +1031,10 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         }
     }
 
-    static void fillTlsInfo(ClientResponseHead& head, const Exchange& e)
+    static void fillTlsInfo(ClientResponseHead& head, const std::shared_ptr<Conn>& conn)
     {
-        if (e.conn && e.conn->tls)
-            head.tlsInfo = ClientTlsInfo{e.conn->tls->tlsVersion(), e.conn->tls->peerIssuer()};
+        if (conn && conn->tls)
+            head.tlsInfo = ClientTlsInfo{conn->tls->tlsVersion(), conn->tls->peerIssuer()};
     }
 
     std::shared_ptr<Exchange> streamExchange(const std::shared_ptr<H2Session>& s, std::uint32_t stream)
@@ -1075,7 +1075,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             head.reason = reasonPhrase(head.status);
             e->headDelivered = true;
             e->stage = Exchange::Stage::Body;
-            fillTlsInfo(head, *e);
+            fillTlsInfo(head, s->conn);  // (the connection of a stream is that of its session)
             if (e->handlers.onHead)
                 e->handlers.onHead(std::move(head));
             if (exchanges.find(e->id) == exchanges.end())

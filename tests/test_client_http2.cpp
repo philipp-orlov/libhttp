@@ -21,6 +21,7 @@ struct Result
     std::string reason;
     std::string body;
     std::string contentType;
+    std::string tlsVersion;
     int error = 0;
     bool done = false;
 };
@@ -31,6 +32,7 @@ http::ClientHandlers collect(Result& r)
     h.onHead = [&r](http::ClientResponseHead&& head) {
         r.status = head.status;
         r.reason = head.reason;
+        r.tlsVersion = head.tlsInfo.version;
         for (auto& [k, v] : head.headers)
             if (k == "content-type")
                 r.contentType = v;
@@ -215,8 +217,10 @@ TEST(h2OverTlsByAlpn)
                 return true;
         return !echoed.done;
     });
-    for (auto& r : results)
+    for (auto& r : results) {
         CHECK_EQ(r.status, 200);
+        CHECK(r.tlsVersion.rfind("TLSv1.", 0) == 0);  // (each stream has the TLS facts of the connection)
+    }
     CHECK(echoed.body == post.body);
     CHECK_EQ(client.stats().connects, std::uint64_t(1));  // all of them waited for the first connection's ALPN
     CHECK(f.peakActive > 10);
