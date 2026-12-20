@@ -194,7 +194,7 @@ std::string TlsStream::peerIssuer() const
     X509* peer = SSL_get0_peer_certificate(ssl_.get());
     if (!peer)
         return {};
-    X509_NAME* name = X509_get_issuer_name(peer);
+    const X509_NAME* name = X509_get_issuer_name(peer);
     for (int nid : {NID_organizationName, NID_commonName}) {
         const int at = X509_NAME_get_index_by_NID(name, nid, -1);
         unsigned char* text = nullptr;

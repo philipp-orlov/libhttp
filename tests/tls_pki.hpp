@@ -175,9 +175,11 @@ struct Pki
         X509_gmtime_adj(X509_getm_notBefore(cert.get()), -60);
         X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600);
         X509_set_pubkey(cert.get(), pkey.get());
-        auto* name = X509_get_subject_name(cert.get());
-        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(commonName), -1, -1, 0);
-        X509_set_issuer_name(cert.get(), name);
+        // OpenSSL 4 gives the certificate's own name only as const: build a name and copy it in.
+        std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name(X509_NAME_new(), X509_NAME_free);
+        X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(commonName), -1, -1, 0);
+        X509_set_subject_name(cert.get(), name.get());
+        X509_set_issuer_name(cert.get(), name.get());
         X509V3_CTX ctx;
         X509V3_set_ctx_nodb(&ctx);
         X509V3_set_ctx(&ctx, cert.get(), cert.get(), nullptr, nullptr, 0);

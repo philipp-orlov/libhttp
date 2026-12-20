@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <openssl/pem.h>
+#include <openssl/x509v3.h>
 #if defined(_WIN32)
 #include <openssl/applink.c>  // OpenSSL's DLL writes to the test's FILE* through this
 #endif
@@ -317,10 +318,20 @@ int main()
     X509_gmtime_adj(X509_getm_notBefore(certificate.get()), -60);
     X509_gmtime_adj(X509_getm_notAfter(certificate.get()), 3600);
     X509_set_pubkey(certificate.get(), key.get());
-    auto* name = X509_get_subject_name(certificate.get());
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+    // OpenSSL 4 gives the certificate's own name only as const: build a name and copy it in.
+    std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name(X509_NAME_new(), X509_NAME_free);
+    X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
                                reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0);
-    X509_set_issuer_name(certificate.get(), name);
+    X509_set_subject_name(certificate.get(), name.get());
+    X509_set_issuer_name(certificate.get(), name.get());
+    // OpenSSL 4 checks the host name against the subjectAltName only, not the common name.
+    X509V3_CTX extensionContext;
+    X509V3_set_ctx_nodb(&extensionContext);
+    X509V3_set_ctx(&extensionContext, certificate.get(), certificate.get(), nullptr, nullptr, 0);
+    std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> alternativeName(
+        X509V3_EXT_conf_nid(nullptr, &extensionContext, NID_subject_alt_name, const_cast<char*>("DNS:localhost")),
+        X509_EXTENSION_free);
+    check(alternativeName && X509_add_ext(certificate.get(), alternativeName.get(), -1) == 1);
     check(X509_sign(certificate.get(), key.get(), EVP_sha256()) > 0);
     check(PEM_write_X509(certificateFile, certificate.get()) == 1);
     check(PEM_write_PrivateKey(keyFile, key.get(), nullptr, nullptr, 0, nullptr, nullptr) == 1);
