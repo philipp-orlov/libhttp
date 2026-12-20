@@ -118,7 +118,7 @@ struct Client
         : descriptor(connectTo(port)), ssl(SSL_new(context), SSL_free)
     {
         check(ssl && SSL_set_fd(ssl.get(), descriptor) == 1 &&
-              SSL_set1_host(ssl.get(), "localhost") == 1);
+              X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl.get()), "localhost", 0) == 1);
     }
     ~Client() { ::close(descriptor); }
     void send(const std::string& data)
@@ -238,7 +238,7 @@ void exerciseServer(http::Server& server, SSL_CTX* clientContext)
         }
         {
             Client wrongHost(port, clientContext);
-            SSL_set1_host(wrongHost.ssl.get(), "wrong.example");
+            X509_VERIFY_PARAM_set1_host(SSL_get0_param(wrongHost.ssl.get()), "wrong.example", 0);
             check(SSL_connect(wrongHost.ssl.get()) != 1);
         }
         {
@@ -435,7 +435,7 @@ int main()
     SSL_CTX_set_verify(clientContext.get(), SSL_VERIFY_PEER, nullptr);
     std::unique_ptr<SSL, decltype(&SSL_free)> client(SSL_new(clientContext.get()), SSL_free);
     SSL_set_fd(client.get(), sockets[1]);
-    SSL_set1_host(client.get(), "localhost");
+    X509_VERIFY_PARAM_set1_host(SSL_get0_param(client.get()), "localhost", 0);
     check(tlsConnect(client.get()) == 1);
     check(tlsWrite(client.get(), payload.data(), static_cast<int>(payload.size())) ==
           static_cast<int>(payload.size()));

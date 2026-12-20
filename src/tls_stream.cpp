@@ -240,7 +240,7 @@ TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext
     const bool literal = ::inet_pton(AF_INET, serverName.c_str(), &probe) == 1 ||
                          ::inet_pton(AF_INET6, serverName.c_str(), &probe) == 1;
     const int set = literal ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_.get()), serverName.c_str())
-                            : SSL_set1_host(ssl_.get(), serverName.c_str());
+                            : X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl_.get()), serverName.c_str(), 0);
     if (set != 1)
         throw std::runtime_error("cannot set the expected host name");
     if (!literal)

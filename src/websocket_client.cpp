@@ -365,7 +365,7 @@ struct WebSocketClient::Impl
         const bool literal = ::inet_pton(AF_INET, url.host.c_str(), &probe) == 1 || ::inet_pton(AF_INET6, url.host.c_str(), &probe) == 1;
         if (!options.insecureSkipVerify) {
             const int set = literal ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), url.host.c_str())
-                                    : SSL_set1_host(ssl, url.host.c_str());
+                                    : X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), url.host.c_str(), 0);
             if (set != 1)
                 throw WebSocketError(Kind::Tls, tlsErrors("cannot set the expected host name"));
         }
