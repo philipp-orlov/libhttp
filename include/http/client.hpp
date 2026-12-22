@@ -84,7 +84,7 @@ struct ClientResponseHead
     int status = 0;
     std::string reason;
     std::vector<std::pair<std::string, std::string>> headers;
-    ClientTlsInfo tlsInfo;  ///< https; empty for http (and on SChannel, which does not fill it yet)
+    ClientTlsInfo tlsInfo;  ///< https; empty for http
 };
 
 struct ClientHandlers

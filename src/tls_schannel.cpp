@@ -222,7 +222,8 @@ std::string pkcs8OfEc(const std::string& sec1)
                          der(0x04, sec1));
 }
 
-/// The public key of an NCrypt key or of a certificate, as a CNG blob, to compare them.
+/// The public key of an NCrypt key or of a certificate, as a CNG blob without its magic number, to compare them. (The magic
+/// number differs for one EC key: a PKCS #8 key is imported for ECDH, the key of a certificate for ECDSA.)
 std::string publicBlobOfKey(NCRYPT_KEY_HANDLE key, LPCWSTR type)
 {
     DWORD size = 0;
@@ -232,7 +233,7 @@ std::string publicBlobOfKey(NCRYPT_KEY_HANDLE key, LPCWSTR type)
     if (NCryptExportKey(key, 0, type, nullptr, reinterpret_cast<PBYTE>(&blob[0]), size, &size, 0) != ERROR_SUCCESS)
         return {};
     blob.resize(size);
-    return blob;
+    return blob.substr(sizeof(ULONG));
 }
 std::string publicBlobOfCertificate(PCCERT_CONTEXT certificate, LPCWSTR type)
 {
@@ -248,7 +249,7 @@ std::string publicBlobOfCertificate(PCCERT_CONTEXT certificate, LPCWSTR type)
         blob.resize(size);
     }
     BCryptDestroyKey(key);
-    return blob;
+    return blob.empty() ? blob : blob.substr(sizeof(ULONG));
 }
 
 [[noreturn]] void badConfiguration() { throw std::runtime_error("invalid TLS certificate or private key configuration"); }
@@ -310,6 +311,34 @@ public:
     const std::string& verifyError() const { return verifyError_; }
     /// The protocol ALPN chose, or empty.
     const std::string& protocol() const { return protocol_; }
+    /// The TLS version in OpenSSL's words, or empty before the handshake.
+    std::string version()
+    {
+        SecPkgContext_ConnectionInfo info{};
+        if (!open_ || QueryContextAttributesW(&context, SECPKG_ATTR_CONNECTION_INFO, &info) != SEC_E_OK)
+            return {};
+        return info.dwProtocol & SP_PROT_TLS1_3 ? "TLSv1.3" : info.dwProtocol & SP_PROT_TLS1_2 ? "TLSv1.2" : "";
+    }
+    /// The organization of the issuer of the peer's certificate, or else its common name.
+    std::string issuer()
+    {
+        PCCERT_CONTEXT remote = nullptr;
+        if (!open_ || QueryContextAttributesW(&context, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &remote) != SEC_E_OK || !remote)
+            return {};
+        std::string out;
+        for (const char* attribute : {szOID_ORGANIZATION_NAME, szOID_COMMON_NAME}) {
+            wchar_t name[256] = {};
+            CertGetNameStringW(remote, CERT_NAME_ATTR_TYPE, CERT_NAME_ISSUER_FLAG, const_cast<char*>(attribute), name, 256);
+            if (!name[0])
+                continue;
+            char text[768] = {};
+            WideCharToMultiByte(CP_UTF8, 0, name, -1, text, sizeof text, nullptr, nullptr);
+            out = text;
+            break;
+        }
+        CertFreeCertificateContext(remote);
+        return out;
+    }
     /// Plain text to read, or a whole record not decrypted yet: read() gives bytes without more input.
     bool pending() const
     {
@@ -709,8 +738,8 @@ std::string TlsStream::verifyError() const
     return ssl_ ? ssl_->verifyError() : std::string();
 }
 
-std::string TlsStream::tlsVersion() const { return {}; }
-std::string TlsStream::peerIssuer() const { return {}; }
+std::string TlsStream::tlsVersion() const { return ssl_ ? ssl_->version() : std::string(); }
+std::string TlsStream::peerIssuer() const { return ssl_ ? ssl_->issuer() : std::string(); }
 
 TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context, const std::string& serverName)
     : connection_(std::move(connection))
