@@ -466,10 +466,13 @@ TlsDetails TlsStream::details() const
             d.keyName = group;
         d.keyBits = EVP_PKEY_get_bits(key);
         EVP_PKEY_free(key);
-    } else if (const char* group = SSL_get0_group_name(ssl)) {
+    }
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+    else if (const char* group = SSL_get0_group_name(ssl)) {
         d.keyType = "TLSGroup";  // a hybrid with ML-KEM has no key of one type
         d.keyName = group;
     }
+#endif
     return d;
 }
 
