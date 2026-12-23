@@ -481,6 +481,8 @@ std::string TlsStream::failure(unsigned long* code) const
     if (code)
         *code = failure_;
     const char* reason = failure_ ? ERR_reason_error_string(failure_) : nullptr;
+    if (!reason && ERR_GET_REASON(failure_) == SSL_AD_REASON_OFFSET + SSL_AD_NO_APPLICATION_PROTOCOL)
+        reason = "tlsv1 alert no application protocol";  // OpenSSL 3.0 has no text for this alert
     return reason ? std::string(reason) : std::string();
 }
 
