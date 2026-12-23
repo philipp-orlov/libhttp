@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "http/io_loop.hpp"
@@ -19,8 +20,10 @@
 #include "http/route_pattern.hpp"
 #include "http/router.hpp"
 #include "http/static_files.hpp"
+#include "http/response_stream.hpp"
 #include "http/streaming_connection.hpp"
 #include "http/thread_pool.hpp"
+#include "http/tls_settings.hpp"
 #include "http/websocket_connection.hpp"
 
 namespace http {
@@ -40,6 +43,11 @@ struct TlsConfig
     std::string certificatePem;
     std::string privateKeyPem;
     std::string passphrase;  ///< of an encrypted key given as PEM text
+    /// All of it as settings, in place of the members above: also the authorities of client certificates. ALPN's names
+    /// are the server's own (`protocols` is not read).
+    std::optional<TlsSettings> settings;
+    /// Certificates by the name in the client's hello (SNI), beside `settings`; "*.example.com" takes one label.
+    std::vector<std::pair<std::string, TlsSettings>> names;
 };
 
 struct ServerConfig
@@ -255,6 +263,10 @@ public:
     // the helpers read them with no lock. detach() stops the helpers and waits for them.
     void attach(IoLoop& loop, unsigned helpers, size_t localConnections);
     void detach();
+    // A graceful end of an attached server: it takes no more connections, closes the ones that wait for a request, and
+    // closes each other one once it has answered (a WebSocket, once it closes). `done` runs on the caller's loop when
+    // none is left; detach() may be called at any time, also then. On the loop's thread, once.
+    void drain(std::function<void()> done);
     // The port of the HTTP listener: the one the system chose when port 0 was asked. 0 before listening.
     uint16_t boundPort() const;
     /// The same for the HTTPS listener.
@@ -353,6 +365,10 @@ private:
     unsigned helpers_ = 0;  // attach(): helper loops at most, at loops_[1..helpers_]
     size_t localConnections_ = 0;
     std::atomic<bool> running_{false};
+    void connectionEnded();
+    std::atomic<bool> draining_{false};
+    std::atomic<size_t> openConnections_{0};  // with those on their way to a helper loop
+    std::function<void()> drained_;           // loop 0 only
 };
 
 }  // namespace http

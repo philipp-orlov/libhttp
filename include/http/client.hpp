@@ -24,11 +24,13 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "http/tls_settings.hpp"
 #include "net/io_loop.hpp"
 
 namespace http {
@@ -49,6 +51,13 @@ struct ClientOptions
     bool http2PriorKnowledge = false;
     bool verifyPeer = true;  ///< https: check the server's certificate and name
     std::string caFile;      ///< https: a PEM bundle of trusted roots; empty for the system's
+    /// https: authorities, a client certificate, ciphers and versions as PEM text and names, in place of `caFile`;
+    /// `verifyPeer` and `http2` hold for its `verify` and `protocols`.
+    std::optional<TlsSettings> tls;
+    std::string tlsServerName;  ///< https: the name in the hello and in the certificate; empty: the request's host
+    /// https: the check of the certificate's name in place of the client's own, called once per connection on the
+    /// loop's thread with the name and the certificate in DER; an empty answer accepts it, else it is the error.
+    std::function<std::string(const std::string& host, const std::string& certificate)> checkServer;
     /// Names with a fixed numeric address, in place of the resolver (as /etc/hosts, for tests): a name (any case, no
     /// subdomains) and its address. TLS still checks the certificate against the name.
     std::vector<std::pair<std::string, std::string>> hostAddresses;
@@ -100,6 +109,7 @@ struct ClientWebSocketHandlers
 {
     std::function<void(ClientResponseHead&&)> onOpen;  ///< the 101 answer's head
     std::function<void(std::string_view data, bool binary)> onMessage;
+    std::function<void(std::string_view payload, bool pong)> onControl;  ///< a ping (already answered) or a pong
     /// The end, after onOpen: the peer's close code and reason (1005: none), or 1006 when the connection was lost.
     std::function<void(int code, std::string reason)> onClose;
     /// The handshake failed (no onOpen, no onClose): an errno-style code and a message.
@@ -129,8 +139,14 @@ public:
     bool webSocketSend(std::uint64_t id, std::string_view data, bool binary);
     /// Start the closing handshake (or stop the opening one: onError(ECANCELED)). onClose follows.
     void webSocketClose(std::uint64_t id, int code = 1000, std::string_view reason = {});
+    /// Close the connection now, with no closing handshake: onClose(1006) follows, from the loop.
+    void webSocketTerminate(std::uint64_t id);
     /// Bytes queued and not written yet.
     std::size_t webSocketBuffered(std::uint64_t id) const;
+    /// Paused, a socket reads nothing and no message arrives; after that, messages come from the loop. True when it is open.
+    bool webSocketPause(std::uint64_t id, bool paused);
+    /// A ping or pong frame with at most 125 bytes; false when the socket is not open.
+    bool webSocketControl(std::uint64_t id, bool pong, std::string_view payload = {});
 
     struct Stats
     {

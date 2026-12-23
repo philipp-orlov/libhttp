@@ -268,6 +268,18 @@ if(HTTP_BUILD_TESTS AND BUILD_TESTING)
     add_test(NAME http_attach COMMAND http_test_attach)
     set_tests_properties(http_attach PROPERTIES TIMEOUT 60)
 
+    add_executable(http_test_websocket_control tests/test_websocket_control.cpp)
+    target_link_libraries(http_test_websocket_control PRIVATE http)
+    target_include_directories(http_test_websocket_control PRIVATE ${HTTP_LIBCORE_DIR}/libbase/tests)
+    add_test(NAME http_websocket_control COMMAND http_test_websocket_control)
+    set_tests_properties(http_websocket_control PROPERTIES TIMEOUT 60)
+
+    add_executable(http_test_response_stream tests/test_response_stream.cpp)
+    target_link_libraries(http_test_response_stream PRIVATE http)
+    target_include_directories(http_test_response_stream PRIVATE ${HTTP_LIBCORE_DIR}/libbase/tests)
+    add_test(NAME http_response_stream COMMAND http_test_response_stream)
+    set_tests_properties(http_response_stream PROPERTIES TIMEOUT 60)
+
     add_executable(http_test_raw_routes tests/test_raw_routes.cpp)
     target_link_libraries(http_test_raw_routes PRIVATE http)
     add_test(NAME http_raw_routes COMMAND http_test_raw_routes)

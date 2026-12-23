@@ -42,11 +42,13 @@ struct Pki
     char certificate[32] = "/tmp/libhttp-wss-cert-XXXXXX";
     char key[32] = "/tmp/libhttp-wss-key-XXXXXX";
     char otherCertificate[32] = "/tmp/libhttp-wss-oth-XXXXXX";
+    char otherKey[32] = "/tmp/libhttp-wss-unk-XXXXXX";
     ~Pki()
     {
         unlink(certificate);
         unlink(key);
         unlink(otherCertificate);
+        unlink(otherKey);
     }
 
 #if defined(HTTP_TLS_SCHANNEL)
@@ -202,10 +204,8 @@ struct Pki
         close(mkstemp(key));
         close(mkstemp(otherCertificate));
         write(certificate, key, "localhost", "DNS:localhost,IP:127.0.0.1");
-        char unusedKey[32] = "/tmp/libhttp-wss-unk-XXXXXX";
-        close(mkstemp(unusedKey));
-        write(otherCertificate, unusedKey, "elsewhere", "DNS:elsewhere.example");
-        unlink(unusedKey);
+        close(mkstemp(otherKey));
+        write(otherCertificate, otherKey, "elsewhere", "DNS:elsewhere.example,DNS:*.other.test");
     }
 };
 

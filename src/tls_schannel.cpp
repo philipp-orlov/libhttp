@@ -309,6 +309,7 @@ public:
     std::vector<unsigned char>& output() { return out_; }
     void putInput(const unsigned char* data, size_t size) { in_.insert(in_.end(), data, data + size); }
     const std::string& verifyError() const { return verifyError_; }
+    bool verifies() const { return !context_->server && context_->verifyPeer; }
     /// The protocol ALPN chose, or empty.
     const std::string& protocol() const { return protocol_; }
     /// The TLS version in OpenSSL's words, or empty before the handshake.
@@ -603,6 +604,9 @@ private:
     std::string protocol_;
 };
 
+/// A client context; `ca`: the authorities trusted in place of the system's, in PEM.
+static TlsContext clientContext(bool verifyPeer, const std::string& ca, bool http2);
+
 TlsContext makeTlsContextFromPem(const std::string& certificatePem, const std::string& privateKeyPem, const std::string& passphrase)
 {
     auto context = std::make_shared<SchannelContext>();
@@ -707,17 +711,73 @@ std::string_view TlsStream::selectedProtocol() const
 
 TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool http2)
 {
+    std::ostringstream text;
+    if (verifyPeer && !caFile.empty()) {
+        std::ifstream in(widen(caFile), std::ios::binary);
+        text << in.rdbuf();
+        if (text.str().empty())
+            throw std::runtime_error("cannot load the trusted certificates");
+    }
+    return clientContext(verifyPeer, text.str(), http2);
+}
+
+TlsContext makeClientTlsContext(const TlsSettings& settings)
+{
+    if (!settings.certificate.empty() || !settings.privateKey.empty())
+        throw std::runtime_error("TLS client certificates are not supported on Windows yet");
+    // The check happens inside the handshake: a certificate to report is one to require.
+    const bool http2 = std::find(settings.protocols.begin(), settings.protocols.end(), "h2") != settings.protocols.end();
+    return clientContext(settings.verify != TlsSettings::Verify::None,
+                         settings.ca.empty() ? settings.ca : settings.ca + "\n" + settings.extraCa, http2);
+}
+
+TlsContext makeServerTlsContext(const TlsSettings& settings, const std::vector<std::pair<std::string, TlsSettings>>& names)
+{
+    if (settings.verify != TlsSettings::Verify::None)
+        throw std::runtime_error("TLS client certificates are not supported on Windows yet");
+    if (!names.empty())
+        throw std::runtime_error("TLS certificates by server name are not supported on Windows yet");
+    TlsContext context = makeTlsContextFromPem(settings.certificate, settings.privateKey, settings.passphrase);
+    context->http2 = std::find(settings.protocols.begin(), settings.protocols.end(), "h2") != settings.protocols.end();
+    return context;
+}
+
+TlsDetails TlsStream::details() const
+{
+    TlsDetails d;
+    if (!ssl_)
+        return d;
+    d.protocol = std::string(selectedProtocol());
+    d.nameChecked = ssl_->verifies();
+    if (!d.nameChecked) {
+        d.verifyCode = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
+        d.verifyReason = "unable to verify the first certificate";
+    }
+    return d;
+}
+
+std::string TlsStream::failure(unsigned long* code) const
+{
+    if (code)
+        *code = 0;
+    return {};
+}
+
+void TlsStream::onServerName(std::function<void(const std::string& name)>) {}
+void TlsStream::useCertificate(const TlsContext&) {}
+void TlsStream::onSession(std::function<void(const std::string& session)>) {}
+bool TlsStream::resume(const std::string&) { return false; }
+
+static TlsContext clientContext(bool verifyPeer, const std::string& ca, bool http2)
+{
     auto context = std::make_shared<SchannelContext>();
     context->verifyPeer = verifyPeer;
     context->http2 = http2;
-    if (verifyPeer && !caFile.empty()) {
-        // Only the roots of the file are trusted: a chain engine with them as its exclusive roots.
-        std::ifstream in(widen(caFile), std::ios::binary);
-        std::ostringstream text;
-        text << in.rdbuf();
+    if (verifyPeer && !ca.empty()) {
+        // Only these roots are trusted: a chain engine with them as its exclusive roots.
         context->certificates = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
         size_t loaded = 0;
-        for (const std::string& certificate : pemBlocks(text.str(), "CERTIFICATE"))
+        for (const std::string& certificate : pemBlocks(ca, "CERTIFICATE"))
             loaded += CertAddEncodedCertificateToStore(context->certificates, X509_ASN_ENCODING,
                                                        reinterpret_cast<const BYTE*>(certificate.data()), DWORD(certificate.size()),
                                                        CERT_STORE_ADD_ALWAYS, nullptr)
@@ -741,7 +801,7 @@ std::string TlsStream::verifyError() const
 std::string TlsStream::tlsVersion() const { return ssl_ ? ssl_->version() : std::string(); }
 std::string TlsStream::peerIssuer() const { return ssl_ ? ssl_->issuer() : std::string(); }
 
-TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context, const std::string& serverName)
+TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context, const std::string& serverName, bool)
     : connection_(std::move(connection))
 {
     if (!context)

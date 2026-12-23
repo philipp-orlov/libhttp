@@ -117,4 +117,72 @@ TEST(attachedServerDealsConnectionsToHelperLoops)
     CHECK_EQ(server.boundPort(), uint16_t(0));
 }
 
+// drain(): the listener goes at once, an idle connection too, and a request at work is still answered.
+static void drainWith(unsigned helpers)
+{
+    http::ServerConfig config;
+    config.host = "127.0.0.1";
+    config.port = 0;
+    http::Server server(config);
+    net::IoLoop loop;
+    std::atomic<int> atWork{0};
+    server.onRequest([&](http::HttpContext& c, std::function<void()> done) {
+        ++atWork;
+        loop.post([] {});  // the caller's loop looks at the count
+        c.loop().addTimer(std::chrono::milliseconds(150), [&c, done] {
+            c.text("late");
+            done();
+        });
+    });
+    server.attach(loop, helpers, 1);
+    const uint16_t port = server.boundPort();
+    std::string idle, late[2];
+    std::atomic<int> finished{0};
+    std::thread idleClient([&] {
+        const int fd = testsupport::connectTo(port);
+        char byte;
+        idle = ::recv(fd, &byte, 1, 0) == 0 ? "closed" : "not closed";
+        ::close(fd);
+        ++finished;
+        loop.post([] {});
+    });
+    // (Keep-alive requests: the answer ends the connection all the same.)
+    std::thread clients[2];
+    for (int i = 0; i < 2; ++i)
+        clients[i] = std::thread([&, i] {
+            late[i] = testsupport::roundTrip(port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+            ++finished;
+            loop.post([] {});
+        });
+    bool drained = false;
+    loop.runWhile([&] { return atWork.load() < 2; });
+    server.drain([&] { drained = true; });
+    CHECK_EQ(server.boundPort(), uint16_t(0));
+    CHECK(!drained);
+    loop.runWhile([&] { return !drained || finished.load() < 3; });
+    idleClient.join();
+    for (std::thread& t : clients)
+        t.join();
+    CHECK_EQ(idle, std::string("closed"));
+    for (const std::string& answer : late)
+        CHECK(answer.find("late") != std::string::npos && answer.find("Connection: close") != std::string::npos);
+    server.detach();
+}
+TEST(aDrainedServerAnswersWhatItHas) { drainWith(0); }
+TEST(aDrainedServerWithHelpersAnswersWhatItHas) { drainWith(2); }
+TEST(aServerWithNoConnectionIsDrainedAtOnce)
+{
+    http::ServerConfig config;
+    config.host = "127.0.0.1";
+    config.port = 0;
+    http::Server server(config);
+    net::IoLoop loop;
+    server.attach(loop);
+    bool drained = false;
+    server.drain([&] { drained = true; });
+    CHECK(!drained);  // from the loop, not inside the call
+    loop.runWhile([&] { return !drained; });
+    server.detach();
+}
+
 int main() { return tst::runAll("attach"); }

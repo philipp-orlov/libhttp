@@ -773,6 +773,15 @@ void H2ServerConnection::respond(H2Stream& stream)
     HttpResponse& response = stream.response;
     response.status = wireStatus(response.status);
     const bool statusAllowsBody = response.status != 204 && response.status != 304;
+    if (response.stream && response.stream->failed()) {
+        streamError(stream, h2::Error::InternalError);
+        flushIfOutside();
+        return;
+    }
+    if (response.stream) {
+        beginBody(stream, stream.request.method != HttpMethod::Head && statusAllowsBody);
+        return;
+    }
     const bool hasBody =
         stream.request.method != HttpMethod::Head && statusAllowsBody && !responseBody(response).empty();
     writeHeaders(stream, !hasBody, statusAllowsBody);
@@ -874,7 +883,7 @@ void H2ServerConnection::pump()
         progress = false;
         for (size_t i = 0; i < sendQueue_.size() && out_->size() < kOutputHighWater && sendWindow_ > 0;) {
             H2Stream& stream = *sendQueue_[i];
-            const std::string_view body = stream.streaming ? std::string_view(stream.chunk) : responseBody(stream.response);
+            const std::string_view body = stream.streamed() ? std::string_view(stream.chunk) : responseBody(stream.response);
             const size_t remaining = body.size() - stream.bodyOffset;
             // A window may be negative after the peer lowered SETTINGS_INITIAL_WINDOW_SIZE (RFC 9113 §6.9.2).
             const int64_t window = std::max<int64_t>(0, std::min(stream.sendWindow, sendWindow_));
@@ -885,7 +894,7 @@ void H2ServerConnection::pump()
                 continue;
             }
             const bool all = length == remaining;
-            const bool end = all && (!stream.streaming || stream.streamEnding);
+            const bool end = all && (!stream.streamed() || stream.streamEnding);
             h2::putFrameHeader(*out_, static_cast<uint32_t>(length), h2::FrameType::Data, end ? h2::kEndStream : 0,
                                stream.id);
             out_->append(body.data() + stream.bodyOffset, length);
@@ -899,10 +908,12 @@ void H2ServerConnection::pump()
             }
             stream.queued = false;
             sendQueue_.erase(sendQueue_.begin() + static_cast<std::ptrdiff_t>(i));
-            if (stream.streaming) {
+            if (stream.streamed()) {
                 stream.chunk.clear();
                 stream.bodyOffset = 0;
             }
+            if (!end && stream.bodyWaited)
+                bodyDrained(stream);
             if (end)
                 finishLocal(stream);
         }
@@ -967,6 +978,81 @@ void H2ServerConnection::streamClose(H2Stream& stream)
     flushIfOutside();
 }
 
+// --- a handler's ResponseStream ---
+
+void H2ServerConnection::beginBody(H2Stream& stream, bool hasBody)
+{
+    stream.body = std::move(stream.response.stream);
+    if (hasBody) {
+        H2Stream* const target = &stream;
+        const uint64_t generation = stream.generation;
+        stream.body->bind([target, generation](ResponseStream::Control what, std::string_view data, int) {
+            return target->generation == generation && target->active ? target->connection.bodyControl(*target, what, data)
+                                                                      : size_t(0);
+        });
+    }
+    writeHeaders(stream, !hasBody, false);
+    if (!hasBody)
+        finishLocal(stream);
+    flushIfOutside();
+}
+
+size_t H2ServerConnection::bodyControl(H2Stream& stream, ResponseStream::Control what, std::string_view data)
+{
+    using Control = ResponseStream::Control;
+    if (failed_ || stream.streamEnding)
+        return 0;
+    switch (what) {
+        case Control::Write:
+            if (data.empty())
+                return 1;
+            if (stream.chunk.size() > 65536 && stream.bodyOffset > stream.chunk.size() / 2) {
+                stream.chunk.erase(0, stream.bodyOffset);
+                stream.bodyOffset = 0;
+            }
+            stream.chunk.append(data);
+            enqueue(stream);
+            pump();
+            flushIfOutside();
+            return 1;
+        case Control::Buffered: {
+            const size_t waiting = stream.chunk.size() - stream.bodyOffset;
+            stream.bodyWaited = stream.bodyWaited || waiting != 0;
+            return waiting;
+        }
+        case Control::End:
+            stream.streamEnding = true;
+            if (stream.chunk.empty()) {
+                h2::putFrameHeader(*out_, 0, h2::FrameType::Data, h2::kEndStream, stream.id);
+                finishLocal(stream);
+                flushIfOutside();
+            }
+            return 1;
+        case Control::Abort:
+            stream.streamEnding = true;
+            streamError(stream, h2::Error::InternalError);
+            flushIfOutside();
+            return 1;
+        case Control::IdleTimeout: break;
+    }
+    return 0;
+}
+
+void H2ServerConnection::bodyDrained(H2Stream& stream)
+{
+    stream.bodyWaited = false;
+    if (!loop_)
+        return;
+    H2Stream* const target = &stream;
+    const uint64_t generation = stream.generation;
+    const std::shared_ptr<ResponseStream> body = stream.body;
+    // From the loop, not inside the writer's own call. (The body is checked first: it is unbound when the stream ends.)
+    loop_->tryPost([body, target, generation] {
+        if (body->drainedCallback() && target->generation == generation)
+            body->drainedCallback()();
+    });
+}
+
 // --- streams ---
 
 H2Stream* H2ServerConnection::find(uint32_t id) const
@@ -1028,7 +1114,29 @@ void H2ServerConnection::closeStream(H2Stream& stream)
             }
         }
     }
+    if (stream.body) {
+        auto body = std::move(stream.body);
+        if (!stream.streamEnding && body->closeCallback()) {
+            try {
+                body->closeCallback()();
+            } catch (...) {
+            }
+        }
+        auto release = [body] { body->releaseCallbacks(); };
+        if (!loop_ || !loop_->tryPost(release)) {
+            try {
+                if (loop_)
+                    loop_->postControl(release);
+                else
+                    release();
+            } catch (...) {
+                release();
+            }
+        }
+    }
     if (stream.handlerPending) {
+        if (stream.context.disconnected_)
+            std::exchange(stream.context.disconnected_, nullptr)();
         // The handler holds the request and the context: the stream stays out of the pool until done.
         stream.detached = true;
         ++detachedStreams_;
@@ -1068,9 +1176,11 @@ void H2ServerConnection::recycle(H2Stream& stream)
         stream.response.pooledBody = Buffer();
     stream.context.reset();
     stream.routeParams.clear();
+    stream.response.stream.reset();
     stream.streaming.reset();
+    stream.body.reset();
     stream.chunk.clear();
-    stream.streamEnding = false;
+    stream.streamEnding = stream.bodyWaited = false;
     free_.push_back(&stream);
 }
 

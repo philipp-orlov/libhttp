@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(HTTP_WITH_SSL) && !defined(HTTP_TLS_SCHANNEL)
@@ -13,6 +15,7 @@
 #endif
 
 #include "http/io_loop.hpp"
+#include "http/tls_settings.hpp"
 
 namespace http::internal {
 
@@ -36,6 +39,11 @@ TlsContext makeTlsContextFromPem(const std::string& certificatePem, const std::s
 /// or the system's roots when it is empty, or not checked at all with `verifyPeer` false.
 /// `http2`: "h2" is offered in ALPN before "http/1.1".
 TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool http2 = false);
+/// A context of a client or of a server, from its settings; throws std::runtime_error, its text OpenSSL's reason.
+/// `names`: certificates a server picks by the name in the client's hello ("*.example.com" takes one label).
+TlsContext makeClientTlsContext(const TlsSettings& settings);
+TlsContext makeServerTlsContext(const TlsSettings& settings,
+                                const std::vector<std::pair<std::string, TlsSettings>>& names = {});
 /// A server context offers "h2" in ALPN before "http/1.1" (without TLS, this does nothing).
 void offerHttp2(const TlsContext& context);
 
@@ -71,8 +79,10 @@ private:
 class TlsStream : public std::enable_shared_from_this<TlsStream>
 {
 public:
-    /// A server connection; with `serverName`, a client one to that host (SNI, and the certificate must name it).
-    TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context, const std::string& serverName = {});
+    /// A server connection; with `serverName`, a client one to that host (SNI, and with `checkName` the certificate
+    /// must name it).
+    TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context, const std::string& serverName = {},
+              bool checkName = true);
     ~TlsStream();
     void asyncRead(unsigned char* buffer, size_t capacity, IoCallback callback);
     void asyncWrite(const unsigned char* data, size_t length, IoCallback callback);
@@ -99,6 +109,19 @@ public:
     std::string verifyError() const;
     /// Once the handshake is done: the TLS version ("TLSv1.3"), and the organization (or else the common name) of the
     /// issuer of the peer's certificate. Empty on SChannel.
+    TlsDetails details() const;
+    /// Why the connection failed, in OpenSSL's words ("tlsv1 alert certificate required"), or empty; `code`, when not
+    /// null, gets OpenSSL's packed number.
+    std::string failure(unsigned long* code = nullptr) const;
+    /// A server connection, before its first read: `hook` gets the name in the client's hello (empty: none), and the
+    /// handshake waits until useCertificate() is called, inside the hook or later. (Not on SChannel.)
+    void onServerName(std::function<void(const std::string& name)> hook);
+    /// The certificate (and the authorities) of `context` for this connection; null: those of its own context.
+    void useCertificate(const TlsContext& context);
+    /// A client connection, before its handshake: `hook` gets each session the server gives, to be passed to resume() of
+    /// a later connection to the same server. (Not on SChannel.)
+    void onSession(std::function<void(const std::string& session)> hook);
+    bool resume(const std::string& session);
     std::string tlsVersion() const;
     std::string peerIssuer() const;
 
@@ -108,7 +131,7 @@ private:
     void pump(bool reads = true);
     bool flush();
     void receive();
-    void fail();
+    void fail(bool alert = false);
     void finishClose();
 #endif
 
@@ -117,6 +140,17 @@ private:
 #ifdef HTTP_TLS_SCHANNEL
     std::unique_ptr<SchannelSession> ssl_;
 #else
+    TlsContext context_;  // what its callbacks point to lives as long as the connection
+    static int chooseCertificate(SSL* ssl, void* stream);
+    friend TlsContext makeClientTlsContext(const TlsSettings& settings);
+    static int keepSession(SSL* ssl, SSL_SESSION* session);
+    void linger();
+    void dropInput();
+    std::function<void(const std::string&)> sessionHook_;
+    std::vector<std::string> sessions_;  // new ones, for the hook
+    std::function<void(const std::string&)> nameHook_;
+    bool certificateChosen_ = false;
+    unsigned long failure_ = 0;
     std::unique_ptr<SSL, decltype(&SSL_free)> ssl_{nullptr, SSL_free};
 #endif
     // Ciphertext arrives in the loop's own receive buffer and goes straight into

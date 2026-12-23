@@ -11,6 +11,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <sys/socket.h>
 #endif
 
 #include <algorithm>
@@ -158,6 +159,394 @@ std::string_view TlsStream::selectedProtocol() const
     return std::string_view(reinterpret_cast<const char*>(protocol), length);
 }
 
+namespace {
+using Bio = std::unique_ptr<BIO, decltype(&BIO_free)>;
+using Certificate = std::unique_ptr<X509, decltype(&X509_free)>;
+
+[[noreturn]] void refuse(const char* what)
+{
+    // The last error: the first ones are what the library tried before.
+    const unsigned long code = ERR_peek_last_error();
+    ERR_clear_error();
+    if (!code)
+        throw std::runtime_error(what);
+    char text[256];
+    ERR_error_string_n(code, text, sizeof text);
+    throw std::runtime_error(text);
+}
+
+std::string derOf(X509* certificate)
+{
+    if (!certificate)
+        return {};
+    const int size = i2d_X509(certificate, nullptr);
+    std::string out(size > 0 ? size_t(size) : 0, '\0');
+    unsigned char* at = reinterpret_cast<unsigned char*>(out.data());
+    if (size > 0)
+        i2d_X509(certificate, &at);
+    return out;
+}
+
+size_t addAuthorities(X509_STORE* store, const std::string& pem)
+{
+    Bio in(BIO_new_mem_buf(pem.data(), int(pem.size())), BIO_free);
+    size_t added = 0;
+    while (in) {
+        Certificate next(PEM_read_bio_X509_AUX(in.get(), nullptr, nullptr, nullptr), X509_free);
+        if (!next)
+            break;
+        added += X509_STORE_add_cert(store, next.get()) == 1;
+    }
+    ERR_clear_error();  // the end of the text reads as an error
+    return added;
+}
+
+int acceptAny(int, X509_STORE_CTX*)
+{
+    return 1;
+}
+
+/// The name of a verification result, as Node gives it.
+const char* verifyName(long result)
+{
+    switch (result) {
+#define HTTP_VERIFY_NAME(name) \
+    case X509_V_ERR_##name: return #name;
+        HTTP_VERIFY_NAME(UNABLE_TO_GET_ISSUER_CERT)
+        HTTP_VERIFY_NAME(UNABLE_TO_GET_CRL)
+        HTTP_VERIFY_NAME(UNABLE_TO_DECRYPT_CERT_SIGNATURE)
+        HTTP_VERIFY_NAME(UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY)
+        HTTP_VERIFY_NAME(CERT_SIGNATURE_FAILURE)
+        HTTP_VERIFY_NAME(CERT_NOT_YET_VALID)
+        HTTP_VERIFY_NAME(CERT_HAS_EXPIRED)
+        HTTP_VERIFY_NAME(DEPTH_ZERO_SELF_SIGNED_CERT)
+        HTTP_VERIFY_NAME(SELF_SIGNED_CERT_IN_CHAIN)
+        HTTP_VERIFY_NAME(UNABLE_TO_GET_ISSUER_CERT_LOCALLY)
+        HTTP_VERIFY_NAME(UNABLE_TO_VERIFY_LEAF_SIGNATURE)
+        HTTP_VERIFY_NAME(CERT_CHAIN_TOO_LONG)
+        HTTP_VERIFY_NAME(CERT_REVOKED)
+        HTTP_VERIFY_NAME(INVALID_CA)
+        HTTP_VERIFY_NAME(PATH_LENGTH_EXCEEDED)
+        HTTP_VERIFY_NAME(INVALID_PURPOSE)
+        HTTP_VERIFY_NAME(CERT_UNTRUSTED)
+        HTTP_VERIFY_NAME(CERT_REJECTED)
+        HTTP_VERIFY_NAME(HOSTNAME_MISMATCH)
+#undef HTTP_VERIFY_NAME
+        case X509_V_ERR_IP_ADDRESS_MISMATCH: return "HOSTNAME_MISMATCH";
+        default: return "UNSPECIFIED";
+    }
+}
+
+/// The result of the check of the peer's certificate. A leaf that came alone, its issuer unknown: Node and OpenSSL's
+/// own tools end at "unable to verify the first certificate"; a handshake that stops at the first error ends one before.
+long verifyResultOf(SSL* ssl)
+{
+    const long result = SSL_get_verify_result(ssl);
+    STACK_OF(X509)* chain = SSL_get_peer_cert_chain(ssl);
+    if (result == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY && !SSL_is_server(ssl) && (!chain || sk_X509_num(chain) <= 1))
+        return X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE;
+    return result;
+}
+
+void applySettings(SSL_CTX* context, const TlsSettings& settings)
+{
+    ERR_clear_error();
+    SSL_CTX_set_options(context, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
+    SSL_CTX_set_mode(context, SSL_MODE_RELEASE_BUFFERS);
+    if (SSL_CTX_set_min_proto_version(context, settings.minVersion ? settings.minVersion : TLS1_2_VERSION) != 1 ||
+        SSL_CTX_set_max_proto_version(context, settings.maxVersion) != 1)
+        refuse("invalid TLS protocol version");
+
+    if (!settings.ciphers.empty()) {
+        std::string older, suites;
+        for (size_t at = 0; at <= settings.ciphers.size();) {
+            const size_t end = std::min(settings.ciphers.find(':', at), settings.ciphers.size());
+            const std::string name = settings.ciphers.substr(at, end - at);
+            std::string& list = name.compare(0, 4, "TLS_") == 0 ? suites : older;
+            if (!name.empty())
+                list += (list.empty() ? "" : ":") + name;
+            at = end + 1;
+        }
+        if ((!suites.empty() && SSL_CTX_set_ciphersuites(context, suites.c_str()) != 1) ||
+            (!older.empty() && SSL_CTX_set_cipher_list(context, older.c_str()) != 1))
+            refuse("invalid TLS ciphers");
+    }
+
+    if (!settings.groups.empty() && SSL_CTX_set1_groups_list(context, settings.groups.c_str()) != 1) {
+        ERR_clear_error();
+        throw std::runtime_error("Failed to set ECDH curve");
+    }
+
+    if (!settings.certificate.empty()) {
+        Bio in(BIO_new_mem_buf(settings.certificate.data(), int(settings.certificate.size())), BIO_free);
+        Certificate leaf(in ? PEM_read_bio_X509_AUX(in.get(), nullptr, nullptr, nullptr) : nullptr, X509_free);
+        if (!leaf || SSL_CTX_use_certificate(context, leaf.get()) != 1)
+            refuse("invalid TLS certificate");
+        while (X509* next = PEM_read_bio_X509(in.get(), nullptr, nullptr, nullptr)) {
+            if (SSL_CTX_add0_chain_cert(context, next) != 1) {
+                X509_free(next);
+                refuse("invalid TLS certificate");
+            }
+        }
+        ERR_clear_error();
+    }
+    if (!settings.privateKey.empty()) {
+        Bio in(BIO_new_mem_buf(settings.privateKey.data(), int(settings.privateKey.size())), BIO_free);
+        std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+            in ? PEM_read_bio_PrivateKey(in.get(), nullptr, nullptr, const_cast<char*>(settings.passphrase.c_str())) : nullptr,
+            EVP_PKEY_free);
+        if (!key || SSL_CTX_use_PrivateKey(context, key.get()) != 1 ||
+            (!settings.certificate.empty() && SSL_CTX_check_private_key(context) != 1))
+            refuse("invalid TLS private key");
+    }
+
+    X509_STORE* store = SSL_CTX_get_cert_store(context);
+    if (settings.verify != TlsSettings::Verify::None) {
+        // (A text with no certificate in it: nobody is trusted.)
+        if (!settings.ca.empty())
+            addAuthorities(store, settings.ca);
+        else if (SSL_CTX_set_default_verify_paths(context) != 1)
+            throw std::runtime_error("cannot load the trusted certificates");
+    }
+    if (!settings.extraCa.empty())
+        addAuthorities(store, settings.extraCa);
+}
+
+/// The names in the form of the wire: a length before each.
+std::string wireProtocols(const std::vector<std::string>& names)
+{
+    std::string out;
+    for (const std::string& name : names) {
+        if (name.empty() || name.size() > 255)
+            throw std::runtime_error("invalid ALPN protocol name");
+        out += char(name.size());
+        out += name;
+    }
+    return out;
+}
+
+/// What the callbacks of a server context read; the context's TlsContext keeps it.
+struct ServerChoices
+{
+    std::string protocols;
+    std::vector<std::pair<std::string, TlsContext>> names;
+
+    static int protocol(SSL*, const unsigned char** output, unsigned char* outputLength, const unsigned char* input,
+                        unsigned int inputLength, void* self)
+    {
+        const std::string& mine = static_cast<ServerChoices*>(self)->protocols;
+        unsigned char* selected = nullptr;
+        if (SSL_select_next_proto(&selected, outputLength, reinterpret_cast<const unsigned char*>(mine.data()),
+                                  unsigned(mine.size()), input, inputLength) != OPENSSL_NPN_NEGOTIATED)
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        *output = selected;
+        return SSL_TLSEXT_ERR_OK;
+    }
+    static int name(SSL* ssl, int*, void* self)
+    {
+        const char* asked = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+        if (!asked)
+            return SSL_TLSEXT_ERR_NOACK;
+        std::string host(asked);
+        std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : char(c); });
+        for (const auto& [pattern, context] : static_cast<ServerChoices*>(self)->names) {
+            const size_t dot = host.find('.');
+            if (pattern == host || (pattern.compare(0, 2, "*.") == 0 && dot != std::string::npos && dot > 0 &&
+                                    host.compare(dot, std::string::npos, pattern, 1, std::string::npos) == 0)) {
+                SSL_set_SSL_CTX(ssl, context.get());
+                SSL_set_verify(ssl, SSL_CTX_get_verify_mode(context.get()), SSL_CTX_get_verify_callback(context.get()));
+                return SSL_TLSEXT_ERR_OK;
+            }
+        }
+        return SSL_TLSEXT_ERR_OK;
+    }
+};
+}  // namespace
+
+TlsContext makeClientTlsContext(const TlsSettings& settings)
+{
+    TlsContext context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    if (!context)
+        throw std::runtime_error("cannot create TLS context");
+    applySettings(context.get(), settings);
+#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF  // a server that closes without close_notify ends the stream, as plain TCP would
+    SSL_CTX_set_options(context.get(), SSL_OP_IGNORE_UNEXPECTED_EOF);
+#endif
+    const std::string protocols = wireProtocols(settings.protocols);
+    if (!protocols.empty())
+        SSL_CTX_set_alpn_protos(context.get(), reinterpret_cast<const unsigned char*>(protocols.data()), unsigned(protocols.size()));
+    SSL_CTX_set_verify(context.get(), settings.verify == TlsSettings::Verify::None ? SSL_VERIFY_NONE : SSL_VERIFY_PEER,
+                       settings.verify == TlsSettings::Verify::Report ? acceptAny : nullptr);
+    SSL_CTX_set_session_cache_mode(context.get(), SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+    SSL_CTX_sess_set_new_cb(context.get(), TlsStream::keepSession);
+    return context;
+}
+
+TlsContext makeServerTlsContext(const TlsSettings& settings, const std::vector<std::pair<std::string, TlsSettings>>& names)
+{
+    auto choices = std::make_shared<ServerChoices>();
+    TlsContext context(SSL_CTX_new(TLS_server_method()), [choices](SSL_CTX* c) { SSL_CTX_free(c); });
+    if (!context)
+        throw std::runtime_error("cannot create TLS context");
+    applySettings(context.get(), settings);
+    static const unsigned char kSessions[] = "http";
+    SSL_CTX_set_session_id_context(context.get(), kSessions, sizeof kSessions - 1);
+    choices->protocols = wireProtocols(settings.protocols);
+    if (!choices->protocols.empty())
+        SSL_CTX_set_alpn_select_cb(context.get(), ServerChoices::protocol, choices.get());
+    if (settings.verify != TlsSettings::Verify::None) {
+        const bool require = settings.verify == TlsSettings::Verify::Require;
+        SSL_CTX_set_verify(context.get(), require ? SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT : SSL_VERIFY_PEER,
+                           require ? nullptr : acceptAny);
+        // The names of the authorities go to the client, which picks its certificate by them.
+        Bio in(BIO_new_mem_buf(settings.ca.data(), int(settings.ca.size())), BIO_free);
+        while (in) {
+            Certificate next(PEM_read_bio_X509(in.get(), nullptr, nullptr, nullptr), X509_free);
+            if (!next)
+                break;
+            SSL_CTX_add_client_CA(context.get(), next.get());
+        }
+        ERR_clear_error();
+    }
+    for (const auto& [name, own] : names) {
+        std::string lower(name);
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : char(c); });
+        choices->names.emplace_back(std::move(lower), makeServerTlsContext(own));
+    }
+    if (!choices->names.empty()) {
+        SSL_CTX_set_tlsext_servername_callback(context.get(), ServerChoices::name);
+        SSL_CTX_set_tlsext_servername_arg(context.get(), choices.get());
+    }
+    return context;
+}
+
+TlsDetails TlsStream::details() const
+{
+    TlsDetails d;
+    SSL* ssl = ssl_.get();
+    if (!ssl)
+        return d;
+    d.version = SSL_get_version(ssl);
+    if (const SSL_CIPHER* cipher = SSL_get_current_cipher(ssl)) {
+        d.cipher = SSL_CIPHER_get_name(cipher);
+        if (const char* standard = SSL_CIPHER_standard_name(cipher))
+            d.cipherStandardName = standard;
+    }
+    d.protocol = std::string(selectedProtocol());
+    if (const char* name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name))
+        d.serverName = name;
+    d.resumed = SSL_session_reused(ssl) == 1;
+    d.own = derOf(SSL_get_certificate(ssl));
+    X509* leaf = SSL_get0_peer_certificate(ssl);
+    long result = verifyResultOf(ssl);
+    if (result == X509_V_OK && !leaf)
+        result = X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT;
+    if (result != X509_V_OK) {
+        d.verifyCode = verifyName(result);
+        d.verifyReason = X509_verify_cert_error_string(result);
+    }
+    if (leaf) {
+        d.peer.push_back(derOf(leaf));
+        STACK_OF(X509)* chain = SSL_get0_verified_chain(ssl);
+        if (!chain)
+            chain = SSL_get_peer_cert_chain(ssl);
+        for (int i = 0; chain && i < sk_X509_num(chain); ++i)
+            if (X509_cmp(sk_X509_value(chain, i), leaf) != 0)
+                d.peer.push_back(derOf(sk_X509_value(chain, i)));
+    }
+    EVP_PKEY* key = nullptr;
+    if (SSL_get_peer_tmp_key(ssl, &key) == 1 && key) {
+        char group[64] = {};
+        size_t length = 0;
+        const int type = EVP_PKEY_get_id(key);
+        d.keyType = type == EVP_PKEY_DH ? "DH" : "ECDH";
+        if (type != EVP_PKEY_EC && type != EVP_PKEY_DH && OBJ_nid2sn(type))
+            d.keyName = OBJ_nid2sn(type);
+        else if (EVP_PKEY_get_group_name(key, group, sizeof group, &length) == 1)
+            d.keyName = group;
+        d.keyBits = EVP_PKEY_get_bits(key);
+        EVP_PKEY_free(key);
+    } else if (const char* group = SSL_get0_group_name(ssl)) {
+        d.keyType = "TLSGroup";  // a hybrid with ML-KEM has no key of one type
+        d.keyName = group;
+    }
+    return d;
+}
+
+std::string TlsStream::failure(unsigned long* code) const
+{
+    if (code)
+        *code = failure_;
+    const char* reason = failure_ ? ERR_reason_error_string(failure_) : nullptr;
+    return reason ? std::string(reason) : std::string();
+}
+
+void TlsStream::onServerName(std::function<void(const std::string& name)> hook)
+{
+    if (!ssl_)
+        return;
+    nameHook_ = std::move(hook);
+    SSL_set_cert_cb(ssl_.get(), chooseCertificate, this);
+}
+
+int TlsStream::chooseCertificate(SSL* ssl, void* stream)
+{
+    TlsStream& self = *static_cast<TlsStream*>(stream);
+    if (self.nameHook_) {
+        const char* name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+        std::exchange(self.nameHook_, nullptr)(name ? name : "");
+    }
+    return self.certificateChosen_ ? 1 : -1;  // -1: the handshake waits for useCertificate()
+}
+
+int TlsStream::keepSession(SSL* ssl, SSL_SESSION* session)
+{
+    auto* self = static_cast<TlsStream*>(SSL_get_app_data(ssl));
+    if (!self || !self->sessionHook_)
+        return 0;
+    std::string der(size_t(std::max(i2d_SSL_SESSION(session, nullptr), 0)), '\0');
+    auto* at = reinterpret_cast<unsigned char*>(der.data());
+    i2d_SSL_SESSION(session, &at);
+    self->sessions_.push_back(std::move(der));  // pump() gives them on: the hook could close the stream inside OpenSSL's read
+    return 0;
+}
+
+void TlsStream::onSession(std::function<void(const std::string& session)> hook)
+{
+    if (!ssl_)
+        return;
+    sessionHook_ = std::move(hook);
+    SSL_set_app_data(ssl_.get(), this);
+}
+
+bool TlsStream::resume(const std::string& session)
+{
+    const auto* at = reinterpret_cast<const unsigned char*>(session.data());
+    std::unique_ptr<SSL_SESSION, decltype(&SSL_SESSION_free)> parsed(d2i_SSL_SESSION(nullptr, &at, long(session.size())), SSL_SESSION_free);
+    ERR_clear_error();
+    return ssl_ && parsed && SSL_set_session(ssl_.get(), parsed.get()) == 1;
+}
+
+void TlsStream::useCertificate(const TlsContext& context)
+{
+    if (!ssl_ || closed_ || certificateChosen_)
+        return;
+    if (context) {
+        SSL_CTX* from = context.get();
+        STACK_OF(X509)* chain = nullptr;
+        SSL_CTX_get0_chain_certs(from, &chain);
+        X509* leaf = SSL_CTX_get0_certificate(from);
+        if (leaf && SSL_use_cert_and_key(ssl_.get(), leaf, SSL_CTX_get0_privatekey(from), chain, 1) != 1) {
+            fail();
+            return;
+        }
+        if (SSL_CTX_get_verify_mode(from) != SSL_VERIFY_NONE)
+            SSL_set1_verify_cert_store(ssl_.get(), SSL_CTX_get_cert_store(from));
+    }
+    certificateChosen_ = true;
+    pump();
+}
+
 TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool http2)
 {
     TlsContext context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
@@ -211,12 +600,13 @@ std::string TlsStream::verifyError() const
 {
     if (!ssl_)
         return {};
-    const long result = SSL_get_verify_result(ssl_.get());
+    const long result = verifyResultOf(ssl_.get());
     return result == X509_V_OK ? std::string() : std::string(X509_verify_cert_error_string(result));
 }
 
-TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context, const std::string& serverName)
-    : connection_(std::move(connection))
+TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext& context, const std::string& serverName,
+                     bool checkName)
+    : connection_(std::move(connection)), context_(context)
 {
     if (!context)
         return;
@@ -239,7 +629,8 @@ TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext
     in6_addr probe;
     const bool literal = ::inet_pton(AF_INET, serverName.c_str(), &probe) == 1 ||
                          ::inet_pton(AF_INET6, serverName.c_str(), &probe) == 1;
-    const int set = literal ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_.get()), serverName.c_str())
+    const int set = !checkName ? 1
+                    : literal ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_.get()), serverName.c_str())
                             : X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl_.get()), serverName.c_str(), 0);
     if (set != 1)
         throw std::runtime_error("cannot set the expected host name");
@@ -330,7 +721,10 @@ bool TlsStream::flush()
             return;
         }
         if (self->closed_) {
-            self->finishClose();
+            if (self->failure_ && self->connection_->isOpen())
+                self->linger();
+            else
+                self->finishClose();
             return;
         }
         self->pump();
@@ -397,8 +791,10 @@ void TlsStream::pump(bool reads)
                 if (write)
                     write({0, false, 0});
 
+            } else if (error == SSL_ERROR_WANT_X509_LOOKUP) {
+                // onServerName(): useCertificate() goes on from here.
             } else {
-                fail();
+                fail(true);
             }
             return false;
         };
@@ -459,6 +855,14 @@ void TlsStream::pump(bool reads)
                 ERR_clear_error();
                 const int result = SSL_read(ssl_.get(), target,
                                             static_cast<int>(std::min(readCapacity_, kPlaintextBytes)));
+                while (!sessions_.empty() && sessionHook_) {
+                    const std::string session = std::move(sessions_.front());
+                    sessions_.erase(sessions_.begin());
+                    const auto hook = sessionHook_;  // the hook may close the stream, which lets go of it
+                    hook(session);
+                }
+                if (closed_)
+                    break;
                 if (result > 0) {
                     auto callback = std::exchange(readCallback_, nullptr);
                     {
@@ -487,10 +891,21 @@ void TlsStream::pump(bool reads)
     pumping_ = false;
 }
 
-void TlsStream::fail()
+void TlsStream::fail(bool alert)
 {
+    if (alert)
+        failure_ = ERR_peek_last_error();
     closed_ = true;
-    finishClose();
+    nameHook_ = {};
+    sessionHook_ = {};
+    // The peer learns why: OpenSSL has put its alert in the output.
+    if (alert && !sending_ && BIO_ctrl_pending(SSL_get_wbio(ssl_.get()))) {
+        auto self = shared_from_this();
+        closeTimer_ = connection_->loop().addTimer(std::chrono::seconds(1), [self] { self->finishClose(); });
+        flush();
+    } else {
+        finishClose();
+    }
     auto read = std::exchange(readCallback_, nullptr);
     auto write = std::exchange(writeCallback_, nullptr);
     if (read)
@@ -498,6 +913,33 @@ void TlsStream::fail()
 
     if (write)
         write({0, false, 0});
+}
+
+/// After an alert: a close with bytes of the peer's unread would be a reset, which takes the alert from it. So this side
+/// ends its writing and drops what comes until the peer closes, or the timer does.
+void TlsStream::linger()
+{
+    if (!closeTimer_ || receiving_) {
+        finishClose();
+        return;
+    }
+#if defined(_WIN32)
+    ::shutdown(SOCKET(connection_->nativeHandle()), SD_SEND);
+#else
+    ::shutdown(connection_->nativeHandle(), SHUT_WR);
+#endif
+    dropInput();
+}
+
+void TlsStream::dropInput()
+{
+    auto self = shared_from_this();
+    connection_->asyncRead(nullptr, 0, [self](IoResult result) {
+        if (result.ok && result.bytes)
+            self->dropInput();
+        else
+            self->finishClose();
+    });
 }
 
 void TlsStream::finishClose()
@@ -517,6 +959,8 @@ void TlsStream::close()
     closed_ = true;
     readCallback_ = {};
     writeCallback_ = {};
+    nameHook_ = {};  // the stream can outlive its owner while it closes
+    sessionHook_ = {};
     if (!ssl_ || sending_ || !SSL_is_init_finished(ssl_.get())) {
         finishClose();
         return;
@@ -572,7 +1016,24 @@ TlsContext makeClientTlsContext(bool, const std::string&, bool)
     throw std::runtime_error("TLS support not compiled in (built with HTTP_WITH_SSL=OFF)");
 }
 
-TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext&, const std::string&)
+TlsContext makeClientTlsContext(const TlsSettings&)
+{
+    throw std::runtime_error("TLS support not compiled in (built with HTTP_WITH_SSL=OFF)");
+}
+
+TlsContext makeServerTlsContext(const TlsSettings&, const std::vector<std::pair<std::string, TlsSettings>>&)
+{
+    throw std::runtime_error("TLS support not compiled in (built with HTTP_WITH_SSL=OFF)");
+}
+
+TlsDetails TlsStream::details() const { return {}; }
+std::string TlsStream::failure(unsigned long*) const { return {}; }
+void TlsStream::onServerName(std::function<void(const std::string& name)>) {}
+void TlsStream::useCertificate(const TlsContext&) {}
+void TlsStream::onSession(std::function<void(const std::string& session)>) {}
+bool TlsStream::resume(const std::string&) { return false; }
+
+TlsStream::TlsStream(std::shared_ptr<TcpConnection> connection, const TlsContext&, const std::string&, bool)
     : connection_(std::move(connection))
 {}
 

@@ -46,6 +46,8 @@ void HttpContext::reset()
     cookiesParsed_ = false;
     retireEntries(cookies_, spare_);
     routeParams_.clear();
+    if (disconnected_)
+        disconnected_ = nullptr;
 }
 
 size_t HttpContext::trimSpare(size_t maxBytes)

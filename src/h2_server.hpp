@@ -61,6 +61,10 @@ struct H2Stream
     std::shared_ptr<StreamingConnection> streaming;
     std::string chunk;
     bool streamEnding = false;
+    // The same for a handler's HttpResponse::stream, whose writes add to the chunk while it is being framed.
+    std::shared_ptr<ResponseStream> body;
+    bool bodyWaited = false;  ///< its writer was told that bytes wait: it hears when they are framed
+    bool streamed() const { return streaming || body; }
 };
 
 class H2ServerHost
@@ -102,6 +106,8 @@ public:
     void beginStreaming(H2Stream& stream);
     bool streamWrite(H2Stream& stream, std::string_view data);
     bool streamWriteString(H2Stream& stream, std::string& data);
+    /// What a handler's ResponseStream asks for.
+    size_t bodyControl(H2Stream& stream, ResponseStream::Control what, std::string_view data);
     void streamClose(H2Stream& stream);
 
     /// The socket took the output: more DATA may follow.
@@ -152,6 +158,8 @@ private:
     void writeHeaders(H2Stream& stream, bool endStream, bool withContentLength);
     /// Our END_STREAM is out: the stream closes, with RST_STREAM(NO_ERROR) if the request is not finished.
     void finishLocal(H2Stream& stream);
+    void beginBody(H2Stream& stream, bool hasBody);
+    void bodyDrained(H2Stream& stream);
     void enqueue(H2Stream& stream);
     void pump();
     void flushIfOutside();

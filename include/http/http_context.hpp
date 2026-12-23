@@ -71,6 +71,15 @@ public:
         remote_ = nullptr;
     }
 
+    // `handler` runs on the connection's loop when the peer goes away before the request is answered. For a handler
+    // that answers later; only then is the connection read meanwhile. On that loop, before `done`.
+    void onDisconnect(std::function<void()> handler)
+    {
+        disconnected_ = std::move(handler);
+        if (watch_)
+            watch_();
+    }
+
     // The IoLoop servicing this connection. A handler that offloads work
     // to a thread pool must post() back onto this loop before touching
     // the context or response again -- HttpContext is not thread-safe.
@@ -141,6 +150,8 @@ private:
     std::string remoteAddr_;
     const std::string* remote_ = nullptr;
     IoLoop* loop_ = nullptr;
+    std::function<void()> disconnected_;
+    std::function<void()> watch_;  // the Session's: reads on while the handler works
 };
 
 }  // namespace http

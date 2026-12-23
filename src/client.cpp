@@ -401,16 +401,24 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         if (e->request.tls) {
             try {
                 internal::TlsContext& context = h2 ? tlsContextH2 : tlsContext;
-                if (!context)
+                if (!context && options.tls) {
+                    TlsSettings settings = *options.tls;
+                    settings.verify = options.verifyPeer ? TlsSettings::Verify::Require : TlsSettings::Verify::None;
+                    settings.protocols = h2 ? std::vector<std::string>{"h2", "http/1.1"} : std::vector<std::string>{"http/1.1"};
+                    context = internal::makeClientTlsContext(settings);
+                } else if (!context) {
                     context = internal::makeClientTlsContext(options.verifyPeer, options.caFile, h2);
-                c->tls = std::make_shared<internal::TlsStream>(c->tcp, context, e->request.host);
+                }
+                c->tls = std::make_shared<internal::TlsStream>(
+                    c->tcp, context, options.tlsServerName.empty() ? e->request.host : options.tlsServerName, !options.checkServer);
             } catch (const std::exception& error) {
                 c->close();
                 fail(e->id, EPROTO, error.what(), false);
                 return;
             }
         }
-        if (!h2) {
+        const bool check = e->request.tls && options.checkServer;
+        if (!h2 && !check) {
             send(e);
             return;
         }
@@ -422,7 +430,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         std::weak_ptr<Impl> weak = shared_from_this();
         const std::uint64_t id = e->id;
         static const unsigned char kNothing = 0;
-        c->tls->asyncWrite(&kNothing, 0, [weak, id](net::IoResult res) {
+        c->tls->asyncWrite(&kNothing, 0, [weak, id, h2, check](net::IoResult res) {
             auto self = weak.lock();
             if (!self)
                 return;
@@ -434,8 +442,23 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                 self->connectionFailed(ex, res.errorCode ? res.errorCode : ECONNRESET);
                 return;
             }
+            if (check) {
+                const TlsDetails details = ex->conn->tls->details();
+                const std::string& host = self->options.tlsServerName.empty() ? ex->request.host : self->options.tlsServerName;
+                const std::string why = self->options.checkServer(host, details.peer.empty() ? std::string() : details.peer.front());
+                if (!why.empty()) {
+                    self->fail(id, EPROTO, why, false);
+                    return;
+                }
+                if (!self->exchanges.count(id))  // the check canceled it
+                    return;
+            }
             if (ex->conn->tls->selectedProtocol() == "h2") {
                 self->beginSession(ex);
+                return;
+            }
+            if (!h2) {
+                self->send(ex);
                 return;
             }
             const std::string key = self->keyOf(ex->request);
@@ -1264,6 +1287,8 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         std::string writing;   ///< the frames being written
         bool closeSent = false;
         bool ended = false;
+        bool paused = false;
+        bool reading = false;  ///< a read is on its way
         int closeCode = 1005;
         std::string closeReason;
         std::uint64_t closeTimer = 0;
@@ -1338,6 +1363,9 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
 
     void readSocket(const std::shared_ptr<Socket>& s)
     {
+        if (s->paused || s->reading)
+            return;
+        s->reading = true;
         std::weak_ptr<Impl> weak = weak_from_this();
         const std::uint64_t id = s->id;
         s->conn->read([weak, id](net::IoResult res) {
@@ -1348,6 +1376,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             if (it == self->sockets.end())
                 return;
             const std::shared_ptr<Socket> sock = it->second;
+            sock->reading = false;
             if (!res.ok || res.bytes == 0) {
                 self->endSocket(sock, sock->closeSent && sock->closeCode != 1005 ? sock->closeCode : 1006, sock->closeReason);
                 return;
@@ -1362,6 +1391,8 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
     bool frames(const std::shared_ptr<Socket>& s)
     {
         for (;;) {
+            if (s->paused && !s->closeSent)
+                return true;
             WsFrameHeader h;
             if (!tryParseFrameHeader(s->in, h))
                 return true;
@@ -1418,9 +1449,14 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                     std::string pong;
                     appendMasked(WsOpcode::Pong, payload, pong);
                     queue(s, pong);
-                    break;
+                    [[fallthrough]];
                 }
-                case WsOpcode::Pong: break;
+                case WsOpcode::Pong:
+                    if (s->handlers.onControl && !s->ended && !s->closeSent)
+                        s->handlers.onControl(payload, h.opcode == WsOpcode::Pong);
+                    if (sockets.find(id) == sockets.end())
+                        return false;
+                    break;
                 case WsOpcode::Close: {
                     int code = 1005;
                     std::string reason;
@@ -1524,6 +1560,26 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             onClose(code, std::move(reason));
     }
 
+    /// Reads on, from the loop: the frames kept meanwhile must not run a handler inside its own call.
+    void resumeSocket(const std::shared_ptr<Socket>& s)
+    {
+        if (!s->paused)
+            return;
+        s->paused = false;
+        std::weak_ptr<Impl> weak = weak_from_this();
+        loop.post([weak, id = s->id] {
+            auto self = weak.lock();
+            if (!self)
+                return;
+            const auto it = self->sockets.find(id);
+            if (it == self->sockets.end())
+                return;
+            const std::shared_ptr<Socket> sock = it->second;
+            if (!sock->paused && self->frames(sock))
+                self->readSocket(sock);
+        });
+    }
+
     void closeSocket(const std::shared_ptr<Socket>& s, int code, std::string_view reason)
     {
         if (s->closeSent || s->ended)
@@ -1540,6 +1596,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         s->closeCode = code;
         s->closeReason = std::string(reason);
         queue(s, frame);
+        resumeSocket(s);  // the peer's answer is read, paused or not
         // The peer has a while to answer the close; then the connection goes regardless.
         std::weak_ptr<Impl> weak = shared_from_this();
         std::weak_ptr<Socket> weakSocket = s;
@@ -1643,6 +1700,11 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             const std::string why = e->conn->tls->verifyError();
             if (!why.empty()) {
                 fail(e->id, EPROTO, "certificate verify failed: " + why, false);
+                return;
+            }
+            const std::string reason = e->conn->tls->failure();
+            if (!reason.empty()) {
+                fail(e->id, EPROTO, "TLS handshake failed: " + reason, false);
                 return;
             }
         }
@@ -1863,6 +1925,46 @@ void Client::webSocketClose(std::uint64_t id, int code, std::string_view reason)
         return;
     }
     impl_->closeSocket(it->second, code, reason);
+}
+
+void Client::webSocketTerminate(std::uint64_t id)
+{
+    std::weak_ptr<Impl> weak = impl_;
+    impl_->loop.post([weak, id] {
+        const auto self = weak.lock();
+        if (!self)
+            return;
+        const auto it = self->sockets.find(id);
+        if (it == self->sockets.end())
+            return;
+        const std::shared_ptr<Impl::Socket> s = it->second;
+        if (s->conn)
+            s->conn->close();
+        self->endSocket(s, 1006, {});
+    });
+}
+
+bool Client::webSocketPause(std::uint64_t id, bool paused)
+{
+    const auto it = impl_->sockets.find(id);
+    if (it == impl_->sockets.end() || it->second->closeSent)
+        return false;
+    if (paused)
+        it->second->paused = true;
+    else
+        impl_->resumeSocket(it->second);
+    return true;
+}
+
+bool Client::webSocketControl(std::uint64_t id, bool pong, std::string_view payload)
+{
+    const auto it = impl_->sockets.find(id);
+    if (it == impl_->sockets.end() || it->second->closeSent)
+        return false;
+    std::string frame;
+    impl_->appendMasked(pong ? WsOpcode::Pong : WsOpcode::Ping, payload.substr(0, 125), frame);
+    impl_->queue(it->second, frame);
+    return true;
 }
 
 std::size_t Client::webSocketBuffered(std::uint64_t id) const

@@ -50,6 +50,8 @@ struct WebSocketRouteOptions
     // 0 = ServerConfig::keepAliveTimeoutSeconds. Any frame from the client
     // (a ping included) restarts it.
     int idleTimeoutSeconds = 0;
+    // A quiet client is sent a ping before the idle timeout ends, and only one that does not answer is closed.
+    bool sendPings = false;
 };
 
 // User-facing handle for one upgraded WebSocket connection. The
@@ -107,6 +109,23 @@ public:
             closeFunction_(code, reason);
     }
 
+    // Loop thread only, like send(). pauseReading(): no message arrives until resumeReading(), and the peer is held back
+    // once the system's buffers are full. The idle timeout waits too. Messages come from the loop, never from inside
+    // resumeReading().
+    void pauseReading() { control(Control::Pause); }
+    void resumeReading() { control(Control::Resume); }
+    // A ping or pong frame with at most 125 bytes; false when the connection is closing.
+    bool ping(std::string_view payload = {}) { return control(Control::Ping, payload) != 0; }
+    bool pong(std::string_view payload = {}) { return control(Control::Pong, payload) != 0; }
+    // Closes the connection now, with no closing handshake: the close code is 1006.
+    void terminate() { control(Control::Terminate); }
+    // The bytes that wait because the peer reads slower than this side sends.
+    size_t bufferedBytes() const { return control(Control::Buffered); }
+    // Runs when all that waited for a slow peer has been written.
+    void onDrained(std::function<void()> handler) { onDrained_ = std::move(handler); }
+    // Runs for each ping (already answered) and pong of the peer.
+    void onControl(std::function<void(std::string_view payload, bool pong)> handler) { onControl_ = std::move(handler); }
+
     // The sub-protocol the handshake agreed on ("" if none) and whatever the
     // route's accept hook returned in WebSocketAccept::userData.
     const std::string& subprotocol() const { return subprotocol_; }
@@ -132,6 +151,21 @@ public:
     void setRemoteAddress(std::string address) { remoteAddress_ = std::move(address); }
 
     // --- internal wiring, used by the connection session ---
+    enum class Control : uint8_t
+    {
+        Pause,
+        Resume,
+        Ping,
+        Pong,
+        Terminate,
+        Buffered
+    };
+    void bindControlFunction(std::function<size_t(Control, std::string_view)> controlFunction)
+    {
+        controlFunction_ = std::move(controlFunction);
+    }
+    std::function<void()>& drainedCallback() { return onDrained_; }
+    std::function<void(std::string_view, bool)>& controlCallback() { return onControl_; }
     void bindSendFunction(std::function<void(std::string_view, bool)> sendFunction)
     {
         sendFunction_ = std::move(sendFunction);
@@ -174,6 +208,9 @@ public:
         sendFunction_ = nullptr;
         sendBufferFunction_ = nullptr;
         closeFunction_ = nullptr;
+        controlFunction_ = nullptr;
+        onDrained_ = nullptr;
+        onControl_ = nullptr;
         userData_ = nullptr;
         // post() runs on other threads: the one callback dropped under the lock.
         std::lock_guard<std::mutex> lock(postMutex_);
@@ -181,6 +218,11 @@ public:
     }
 
 private:
+    size_t control(Control what, std::string_view payload = {}) const
+    {
+        return controlFunction_ ? controlFunction_(what, payload) : 0;
+    }
+
     // The object's first cache line: used when the connection closes.
     CloseHandler onClose_;
     uint16_t closeCode_ = 1006;
@@ -197,6 +239,9 @@ private:
     std::function<bool(std::function<void()>)> postFunction_;
     std::vector<std::pair<std::string, std::string>> routeParams_;
     std::string remoteAddress_;
+    std::function<size_t(Control, std::string_view)> controlFunction_;
+    std::function<void()> onDrained_;
+    std::function<void(std::string_view, bool)> onControl_;
 };
 
 using WebSocketHandler = std::function<void(std::shared_ptr<WebSocketConnection>)>;

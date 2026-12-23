@@ -66,7 +66,8 @@ struct TlsServer
         return out;
     }
 
-    explicit TlsServer(const testsupport::Pki& pki, bool fromPem = false)
+    explicit TlsServer(const testsupport::Pki& pki, bool fromPem = false,
+                       const std::function<void(http::TlsConfig&)>& configure = nullptr)
     {
         config.host = "127.0.0.1";
         config.port = 0;
@@ -79,6 +80,8 @@ struct TlsServer
             config.tls->certificatePem = readFile(pki.certificate);
             config.tls->privateKeyPem = readFile(pki.key);
         }
+        if (configure)
+            configure(*config.tls);
         server = std::make_unique<http::Server>(config);
         server->onGet("/hello", [](http::HttpContext& c) { c.text("hello over tls"); });
         server->onPost("/echo", [](http::HttpContext& c) {
@@ -205,5 +208,72 @@ TEST(httpsRefusesWhatItCannotTrust)
         CHECK_EQ(r.body, std::string("hello over tls"));
     }
 }
+
+#if !defined(HTTP_TLS_SCHANNEL)
+TEST(clientCertificates)
+{
+    testsupport::Pki pki;
+    http::TlsSettings own;
+    own.certificate = TlsServer::readFile(pki.certificate);
+    own.privateKey = TlsServer::readFile(pki.key);
+    own.ca = own.certificate;
+    own.verify = http::TlsSettings::Verify::Require;
+    TlsServer s(pki, true, [&](http::TlsConfig& tls) { tls.settings = own; });
+    http::ClientOptions o;
+    o.tls.emplace();
+    o.tls->ca = own.ca;
+    {
+        http::Client client(s.loop, o);
+        Result r = s.get(client, "localhost");  // no certificate: the server's alert tells why
+        CHECK_EQ(r.error, EPROTO);
+        CHECK(r.message.find("certificate required") != std::string::npos);
+    }
+    o.tls->certificate = own.certificate;
+    o.tls->privateKey = own.privateKey;
+    http::Client client(s.loop, o);
+    CHECK_EQ(s.get(client, "localhost").status, 200);
+}
+
+TEST(certificatesByServerName)
+{
+    testsupport::Pki pki;
+    const std::string first = TlsServer::readFile(pki.certificate), second = TlsServer::readFile(pki.otherCertificate);
+    TlsServer s(pki, true, [&](http::TlsConfig& tls) {
+        tls.settings.emplace();
+        tls.settings->certificate = first;
+        tls.settings->privateKey = TlsServer::readFile(pki.key);
+        http::TlsSettings other;
+        other.certificate = second;
+        other.privateKey = TlsServer::readFile(pki.otherKey);
+        tls.names.emplace_back("*.Other.test", other);
+    });
+    const auto certificateFor = [&](const std::string& name) {
+        std::string seen;
+        http::ClientOptions o;
+        o.tls.emplace();
+        o.tls->ca = first + second;
+        o.tlsServerName = name;
+        o.checkServer = [&](const std::string& host, const std::string& der) {
+            CHECK_EQ(host, name);
+            seen = der;
+            return std::string();
+        };
+        http::Client client(s.loop, o);
+        CHECK_EQ(s.get(client, "127.0.0.1").status, 200);
+        return seen;
+    };
+    const std::string plain = certificateFor("localhost");
+    CHECK(!plain.empty());
+    CHECK(certificateFor("a.other.test") != plain);
+    CHECK_EQ(certificateFor("a.b.other.test"), plain);  // "*" stands for one label
+
+    http::ClientOptions o;
+    o.tls.emplace();
+    o.tls->ca = first;
+    o.checkServer = [](const std::string&, const std::string&) { return std::string("not this one"); };
+    http::Client client(s.loop, o);
+    CHECK_EQ(s.get(client, "localhost").message, std::string("not this one"));
+}
+#endif
 
 int main() { return tst::runAll("client_tls"); }
