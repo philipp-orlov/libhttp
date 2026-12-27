@@ -6,6 +6,7 @@
 #include "h2_server.hpp"
 #include "ws_out_queue.hpp"
 
+#include <atomic>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -29,7 +30,27 @@ namespace http {
 
 struct internal::ServerTls
 {
-    TlsContext context;
+    TlsContext context;  // read and replaced with std::atomic_load and std::atomic_store
+    std::shared_ptr<AcmeChallenge> challenge;
+
+    static TlsContext make(const ServerConfig& config, const std::shared_ptr<AcmeChallenge>& challenge)
+    {
+        const TlsConfig& tls = *config.tls;
+        const auto withProtocols = [&config](TlsSettings settings) {
+            settings.protocols = config.http2 ? std::vector<std::string>{"h2", "http/1.1"} : std::vector<std::string>{"http/1.1"};
+            return settings;
+        };
+        std::vector<std::pair<std::string, TlsSettings>> names;
+        for (const auto& [name, settings] : tls.names)
+            names.emplace_back(name, withProtocols(settings));
+        TlsContext context = tls.settings ? makeServerTlsContext(withProtocols(*tls.settings), names)
+                             : tls.certificateFile.empty()
+                                 ? makeTlsContextFromPem(tls.certificatePem, tls.privateKeyPem, tls.passphrase)
+                                 : makeTlsContext(tls.certificateFile, tls.privateKeyFile);
+        if (config.http2 && !tls.settings)
+            offerHttp2(context);
+        return challenge ? withAcmeChallenge(context, challenge) : context;
+    }
 };
 
 namespace {
@@ -2741,21 +2762,8 @@ Server::Server(ServerConfig config) : config_(std::move(config))
 
     if (config_.tls) {
         tls_ = std::make_unique<internal::ServerTls>();
-        const auto withProtocols = [this](TlsSettings settings) {
-            settings.protocols = config_.http2 ? std::vector<std::string>{"h2", "http/1.1"} : std::vector<std::string>{"http/1.1"};
-            return settings;
-        };
-        std::vector<std::pair<std::string, TlsSettings>> names;
-        for (const auto& [name, settings] : config_.tls->names)
-            names.emplace_back(name, withProtocols(settings));
-        tls_->context = config_.tls->settings
-                            ? internal::makeServerTlsContext(withProtocols(*config_.tls->settings), names)
-                        : config_.tls->certificateFile.empty()
-                            ? internal::makeTlsContextFromPem(config_.tls->certificatePem, config_.tls->privateKeyPem,
-                                                              config_.tls->passphrase)
-                            : internal::makeTlsContext(config_.tls->certificateFile, config_.tls->privateKeyFile);
-        if (config_.http2 && !config_.tls->settings)
-            internal::offerHttp2(tls_->context);
+        tls_->challenge = internal::makeAcmeChallenge();
+        tls_->context = internal::ServerTls::make(config_, tls_->challenge);
     }
     if (!config_.maxConnectionsPerLoop || !config_.workerQueueCapacity ||
         !config_.reactorTaskCapacity ||
@@ -2785,6 +2793,33 @@ Server::Server(ServerConfig config) : config_(std::move(config))
     headTailPersistent_ = tail;
     headTailKeepAlive_ = "Connection: keep-alive\r\n" + tail;
     headTailClose_ = "Connection: close\r\n" + tail;
+}
+
+void Server::setCertificate(const std::string& certificatePem, const std::string& privateKeyPem)
+{
+    if (!tls_)
+        throw std::runtime_error("the server has no TLS listener");
+    ServerConfig config;
+    config.http2 = config_.http2;
+    config.tls = config_.tls;
+    TlsConfig& tls = *config.tls;
+    tls.certificateFile.clear();
+    tls.privateKeyFile.clear();
+    if (tls.settings) {
+        tls.settings->certificate = certificatePem;
+        tls.settings->privateKey = privateKeyPem;
+    } else {
+        tls.certificatePem = certificatePem;
+        tls.privateKeyPem = privateKeyPem;
+    }
+    std::atomic_store(&tls_->context, internal::ServerTls::make(config, tls_->challenge));
+}
+
+void Server::setAcmeChallenge(const std::string& certificatePem, const std::string& privateKeyPem)
+{
+    if (!tls_ || !tls_->challenge)
+        throw std::runtime_error("the server cannot answer ACME challenges over TLS");
+    internal::setAcmeChallenge(*tls_->challenge, certificatePem, privateKeyPem);
 }
 
 Server::~Server()
@@ -3004,7 +3039,7 @@ void Server::handleAccept(size_t index, socket_t fd, bool tls)
             ++count;
         }
         stream = std::make_shared<internal::TlsStream>(std::move(tcp),
-                                                       tls ? tls_->context : internal::TlsContext{});
+                                                       tls ? std::atomic_load(&tls_->context) : internal::TlsContext{});
     } catch (...) {
         // TcpConnection owns (and closed) the descriptor once constructed;
         // before that it is still ours.

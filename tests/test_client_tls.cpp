@@ -10,9 +10,11 @@
 #include <string>
 
 #include "http/client.hpp"
+#include "http/internal/tls_stream.hpp"
 #include "http/server.hpp"
 #include "http/websocket_connection.hpp"
 #include "mini_test.hpp"
+#include "net/connect.hpp"
 #include "test_support.hpp"
 #include "tls_pki.hpp"
 
@@ -232,6 +234,88 @@ TEST(clientCertificates)
     o.tls->privateKey = own.privateKey;
     http::Client client(s.loop, o);
     CHECK_EQ(s.get(client, "localhost").status, 200);
+}
+
+TEST(aCertificateReplacedWhileServing)
+{
+    testsupport::Pki pki;
+    const std::string first = TlsServer::readFile(pki.certificate), second = TlsServer::readFile(pki.otherCertificate);
+    for (const bool asSettings : {false, true}) {
+        TlsServer s(pki, true, [&](http::TlsConfig& tls) {
+            if (!asSettings)
+                return;
+            tls.settings.emplace();
+            tls.settings->certificate = first;
+            tls.settings->privateKey = TlsServer::readFile(pki.key);
+        });
+        std::string seen;
+        const auto options = [&](const std::string& protocol) {
+            http::ClientOptions o;
+            o.tls.emplace();
+            o.tls->ca = first + second;
+            if (!protocol.empty())
+                o.tls->protocols = {protocol};
+            o.checkServer = [&](const std::string&, const std::string& der) {
+                seen = der;
+                return std::string();
+            };
+            return o;
+        };
+        http::Client kept(s.loop, options(""));
+        CHECK_EQ(s.get(kept, "127.0.0.1").status, 200);
+        const std::string before = seen;
+        bool refused = false;
+        try {
+            s.server->setCertificate(first, TlsServer::readFile(pki.otherKey));
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        CHECK(refused);
+        CHECK_EQ(s.get(kept, "127.0.0.1").status, 200);
+        s.server->setCertificate(second, TlsServer::readFile(pki.otherKey));
+        CHECK_EQ(s.get(kept, "127.0.0.1").status, 200);  // on its connection from before
+        CHECK_EQ(seen, before);
+        http::Client fresh(s.loop, options(""));
+        CHECK_EQ(s.get(fresh, "127.0.0.1").status, 200);
+        CHECK(!seen.empty() && seen != before);
+
+        // The challenge's certificate is for the authority only, and only while there is one.
+        const std::string normal = seen;
+        const auto asAuthority = [&] {
+            http::TlsSettings settings;
+            settings.protocols = {"acme-tls/1"};
+            std::string certificate;
+            bool done = false;
+            std::shared_ptr<http::internal::TlsStream> stream;
+            sockaddr_storage address;
+            socklen_t length = 0;
+            CHECK(net::numericAddress("127.0.0.1", s.port, address, length));
+            net::TcpConnect connect(s.loop);
+            connect.start(address, length, std::chrono::seconds(5), [&](int fd, int error) {
+                CHECK_EQ(error, 0);
+                stream = std::make_shared<http::internal::TlsStream>(std::make_shared<net::TcpConnection>(s.loop, fd),
+                                                                     http::internal::makeClientTlsContext(settings), "localhost", false);
+                static const unsigned char text[] = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                stream->asyncWrite(text, sizeof text - 1, [&](net::IoResult) {
+                    const http::TlsDetails d = stream->details();
+                    if (d.protocol == "acme-tls/1" && !d.peer.empty())
+                        certificate = d.peer[0];
+                    done = true;
+                });
+            });
+            s.loop.runWhile([&] { return !done; });
+            if (stream)
+                stream->close();
+            return certificate;
+        };
+        s.server->setAcmeChallenge(first, TlsServer::readFile(pki.key));
+        CHECK_EQ(asAuthority(), before);
+        http::Client other(s.loop, options(""));
+        CHECK_EQ(s.get(other, "127.0.0.1").status, 200);
+        CHECK_EQ(seen, normal);
+        s.server->setAcmeChallenge("", "");
+        CHECK(asAuthority().empty());  // no protocol in common
+    }
 }
 
 TEST(certificatesByServerName)

@@ -272,6 +272,14 @@ public:
     /// The same for the HTTPS listener.
     uint16_t boundTlsPort() const;
 
+    /// Another certificate chain and key (PEM text) for the connections that come from now on; those that are there keep
+    /// theirs. The other settings stay. From any thread. Throws std::runtime_error when they are not usable: nothing
+    /// changes then.
+    void setCertificate(const std::string& certificatePem, const std::string& privateKeyPem);
+    /// The certificate for an ACME authority that checks a name by "tls-alpn-01" (RFC 8737); empty texts end it. From any
+    /// thread. OpenSSL only: throws std::runtime_error elsewhere.
+    void setAcmeChallenge(const std::string& certificatePem, const std::string& privateKeyPem);
+
     const ServerConfig& config() const { return config_; }
     BufferPool::Stats bufferStats() const { return buffers_.stats(); }
     // The pool request and response bodies come from. Thread-safe: a worker

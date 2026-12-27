@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 #include <openssl/err.h>
@@ -147,6 +148,50 @@ void offerHttp2(const TlsContext& context)
 {
     static int enabled = 1;
     SSL_CTX_set_alpn_select_cb(context.get(), selectProtocol, &enabled);
+}
+
+struct AcmeChallenge
+{
+    TlsContext context;  // read and replaced with std::atomic_load and std::atomic_store
+
+    static constexpr unsigned char kProtocol[] = {10, 'a', 'c', 'm', 'e', '-', 't', 'l', 's', '/', '1'};
+
+    static int protocol(SSL*, const unsigned char** output, unsigned char* outputLength, const unsigned char*, unsigned int, void*)
+    {
+        *output = kProtocol + 1;
+        *outputLength = kProtocol[0];
+        return SSL_TLSEXT_ERR_OK;
+    }
+    // Before anything of the hello is acted on: the context decides about the certificate and about ALPN.
+    static int hello(SSL* ssl, int*, void* self)
+    {
+        const unsigned char* data = nullptr;
+        size_t size = 0;
+        // The authority offers this protocol and no other: a list of one, after the list's length.
+        if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &data, &size) == 1 &&
+            size == 2 + sizeof kProtocol && std::memcmp(data + 2, kProtocol, sizeof kProtocol) == 0)
+            if (const TlsContext context = std::atomic_load(&static_cast<AcmeChallenge*>(self)->context))
+                SSL_set_SSL_CTX(ssl, context.get());
+        return SSL_CLIENT_HELLO_SUCCESS;
+    }
+};
+
+std::shared_ptr<AcmeChallenge> makeAcmeChallenge() { return std::make_shared<AcmeChallenge>(); }
+
+void setAcmeChallenge(AcmeChallenge& challenge, const std::string& certificatePem, const std::string& privateKeyPem)
+{
+    TlsContext context;
+    if (!certificatePem.empty()) {
+        context = makeTlsContextFromPem(certificatePem, privateKeyPem, std::string());
+        SSL_CTX_set_alpn_select_cb(context.get(), AcmeChallenge::protocol, nullptr);
+    }
+    std::atomic_store(&challenge.context, context);
+}
+
+TlsContext withAcmeChallenge(const TlsContext& context, std::shared_ptr<AcmeChallenge> challenge)
+{
+    SSL_CTX_set_client_hello_cb(context.get(), AcmeChallenge::hello, challenge.get());
+    return TlsContext(context.get(), [context, challenge](SSL_CTX*) {});
 }
 
 std::string_view TlsStream::selectedProtocol() const
@@ -1010,6 +1055,12 @@ TlsContext makeTlsContextFromPem(const std::string&, const std::string&, const s
 }
 
 void offerHttp2(const TlsContext&) {}
+
+struct AcmeChallenge
+{};
+std::shared_ptr<AcmeChallenge> makeAcmeChallenge() { return nullptr; }
+void setAcmeChallenge(AcmeChallenge&, const std::string&, const std::string&) {}
+TlsContext withAcmeChallenge(const TlsContext& context, std::shared_ptr<AcmeChallenge>) { return context; }
 
 std::string_view TlsStream::selectedProtocol() const
 {

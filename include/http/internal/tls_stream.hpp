@@ -47,6 +47,14 @@ TlsContext makeServerTlsContext(const TlsSettings& settings,
 /// A server context offers "h2" in ALPN before "http/1.1" (without TLS, this does nothing).
 void offerHttp2(const TlsContext& context);
 
+/// The certificate that proves a name to an ACME authority (RFC 8737), shared by a server's contexts; none at first.
+struct AcmeChallenge;
+std::shared_ptr<AcmeChallenge> makeAcmeChallenge();
+/// Empty texts: there is none any more. From any thread.
+void setAcmeChallenge(AcmeChallenge& challenge, const std::string& certificatePem, const std::string& privateKeyPem);
+/// `context`, which shows clients that ask for the protocol "acme-tls/1" that certificate instead.
+TlsContext withAcmeChallenge(const TlsContext& context, std::shared_ptr<AcmeChallenge> challenge);
+
 #if defined(HTTP_TLS_SCHANNEL)
 /// One TLS client connection without a loop, for a blocking caller (WebSocketClient): the caller moves the cipher text
 /// between the socket and putInput() / output().

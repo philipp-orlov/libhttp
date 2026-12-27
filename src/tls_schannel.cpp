@@ -731,6 +731,12 @@ TlsContext makeClientTlsContext(const TlsSettings& settings)
                          settings.ca.empty() ? settings.ca : settings.ca + "\n" + settings.extraCa, http2);
 }
 
+struct AcmeChallenge
+{};
+std::shared_ptr<AcmeChallenge> makeAcmeChallenge() { return nullptr; }
+void setAcmeChallenge(AcmeChallenge&, const std::string&, const std::string&) {}
+TlsContext withAcmeChallenge(const TlsContext& context, std::shared_ptr<AcmeChallenge>) { return context; }
+
 TlsContext makeServerTlsContext(const TlsSettings& settings, const std::vector<std::pair<std::string, TlsSettings>>& names)
 {
     if (settings.verify != TlsSettings::Verify::None)
