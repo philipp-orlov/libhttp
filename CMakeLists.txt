@@ -47,6 +47,7 @@ set(HTTP_SOURCES
     src/http_parser.cpp
     src/hpack.cpp
     src/h2_server.cpp
+    src/h2_session.cpp
     src/http_context.cpp
     src/parameters.cpp
     src/tls_stream.cpp
@@ -237,6 +238,11 @@ if(HTTP_BUILD_TESTS AND BUILD_TESTING)
     target_link_libraries(http_test_http2 PRIVATE http)
     add_test(NAME http_http2 COMMAND http_test_http2)
     set_tests_properties(http_http2 PROPERTIES TIMEOUT 120)
+
+    add_executable(http_test_h2_session tests/test_h2_session.cpp)
+    target_link_libraries(http_test_h2_session PRIVATE http)
+    target_include_directories(http_test_h2_session PRIVATE ${HTTP_LIBCORE_DIR}/libbase/tests)
+    add_test(NAME http_h2_session COMMAND http_test_h2_session)
 
     # Socket-level.
     add_executable(http_test_portable_server tests/test_portable_server.cpp)
