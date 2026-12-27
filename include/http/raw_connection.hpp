@@ -120,6 +120,9 @@ using RawHandler = std::function<void(std::string_view head, std::shared_ptr<Raw
 struct RawRouteOptions {
     // A connection that carries nothing either way for this long is closed. 0: ServerConfig::keepAliveTimeoutSeconds.
     int idleTimeoutSeconds = 0;
+    /// The connection ends when the peer's system has not acknowledged bytes for this long (TCP_USER_TIMEOUT): with a
+    /// message now and then, a peer that vanished is noticed. 0: the system's default, minutes. Linux only.
+    int unacknowledgedTimeoutSeconds = 0;
 };
 
 // A header's value from a raw request head (the first of that name, case-insensitive, trimmed); "" if absent.

@@ -11,6 +11,12 @@
 #include <exception>
 #include <unordered_map>
 
+#if defined(__linux__)
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
 #include "http/http_context.hpp"
 #include "http/base64.hpp"
 #include "http/utf8.hpp"
@@ -366,6 +372,12 @@ public:
         headerPhase_ = false;
         webSocketIdleSeconds_ = route.options.idleTimeoutSeconds > 0 ? route.options.idleTimeoutSeconds
                                                                        : server_.config().keepAliveTimeoutSeconds;
+#if defined(__linux__)
+        if (route.options.unacknowledgedTimeoutSeconds > 0) {
+            const unsigned milliseconds = unsigned(route.options.unacknowledgedTimeoutSeconds) * 1000;
+            ::setsockopt(connection_->nativeHandle(), IPPROTO_TCP, TCP_USER_TIMEOUT, &milliseconds, sizeof milliseconds);
+        }
+#endif
         rawConnection_ = std::make_shared<RawConnection>();
         const uint64_t generation = connectionGeneration_;
         IoLoop* loop = &loop_;

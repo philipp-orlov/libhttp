@@ -92,6 +92,7 @@ public:
                     size_t bodyLength);
     void close();
     bool isOpen() const { return connection_->isOpen(); }
+    socket_t nativeHandle() const { return connection_->nativeHandle(); }
     void preferEdgeTriggered() { connection_->preferEdgeTriggered(); }
     const std::string& peerAddress() const { return connection_->peerAddress(); }
     /// The connection itself when no TLS runs on it, or null: its reads and writes then need no detour through here.
