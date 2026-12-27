@@ -190,6 +190,12 @@ Verification:
   frames, and that no handler is left pending.
 - The client is tested against libhttp's own server, nghttpd and h2o, over h2c and TLS.
 
+### HTTP/2 without a socket
+
+`http/h2_session.hpp` has HTTP/2 over any byte stream that you carry: an encrypted channel, a tunnel, a pipe.
+`H2ServerSession` answers with the routes of a `Router`, with response streams; `H2ClientSession` sends requests. You
+pass what the peer sent to `receive()`, and send what the write function is given.
+
 ## JSON
 
 `json::Json` (`include/json/json.hpp`, `src/json.cpp`) is a small,
