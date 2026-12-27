@@ -6,6 +6,7 @@
 #include "h2_server.hpp"
 #include "ws_out_queue.hpp"
 
+#include <atomic>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -50,25 +51,18 @@ int wireStatus(int status)
     return status >= 100 && status <= 999 ? status : 500;
 }
 
-// "HTTP/1.1 200 OK\r\n": the status line of every status a response can go out with, assembled once.
+// "HTTP/1.1 200 OK\r\n": the status line of a status a response can go out with, assembled at its first use and kept.
 std::string_view statusLine(int status)
 {
-    struct Lines
-    {
-        std::string text;
-        uint16_t offset[901] = {};
-        Lines()
-        {
-            for (int code = 100; code <= 999; ++code) {
-                offset[code - 100] = static_cast<uint16_t>(text.size());
-                text += "HTTP/1.1 " + std::to_string(code) + ' ' + reasonPhrase(code) + "\r\n";
-            }
-            offset[900] = static_cast<uint16_t>(text.size());
-        }
-    };
-    static const Lines lines;
-    const int index = status - 100;
-    return std::string_view(lines.text).substr(lines.offset[index], lines.offset[index + 1] - lines.offset[index]);
+    static std::atomic<const std::string*> lines[900];
+    std::atomic<const std::string*>& line = lines[status - 100];
+    const std::string* text = line.load(std::memory_order_acquire);
+    if (!text) {
+        auto made = std::make_unique<const std::string>("HTTP/1.1 " + std::to_string(status) + ' ' + reasonPhrase(status) + "\r\n");
+        if (line.compare_exchange_strong(text, made.get(), std::memory_order_acq_rel))
+            text = made.release();  // (else the line of another thread is there)
+    }
+    return *text;
 }
 
 size_t bodySize(const HttpResponse& response)
