@@ -33,7 +33,7 @@ constexpr size_t kRetainedOutgoingBytes = 4096;
 // callback whose own work pumps another stream of the same loop.
 struct SharedPlaintext
 {
-    unsigned char bytes[kPlaintextBytes];
+    std::unique_ptr<unsigned char[]> bytes;  // made at the first use: a thread's storage has its pages from the start
     bool busy = false;
 };
 thread_local SharedPlaintext t_plaintext;
@@ -850,7 +850,9 @@ void TlsStream::pump(bool reads)
                 unsigned char* target = readBuffer_;
                 const bool shared = readShared_ && !t_plaintext.busy;
                 if (shared) {
-                    target = t_plaintext.bytes;
+                    if (!t_plaintext.bytes)
+                        t_plaintext.bytes.reset(new unsigned char[kPlaintextBytes]);
+                    target = t_plaintext.bytes.get();
                     fallback_.reset();  // a nested read's, no longer needed
                 } else if (readShared_) {
                     if (!fallback_)
