@@ -909,6 +909,16 @@ void H2ServerConnection::pump()
                 ++i;  // waits for a WINDOW_UPDATE
                 continue;
             }
+            if (remaining > peerMaxFrameSize_) {
+                // Room for all of it that goes now, at once: not a new and larger buffer every few frames.
+                const size_t part =
+                    static_cast<size_t>(std::min<int64_t>(int64_t(remaining), window));
+                const size_t whole =
+                    out_->size() + part + (part / peerMaxFrameSize_ + 1) * h2::kFrameHeaderSize;
+                const size_t most = kOutputHighWater + peerMaxFrameSize_ + h2::kFrameHeaderSize;
+                if (const size_t wanted = std::min(whole, most); out_->capacity() < wanted)
+                    out_->reserve(wanted);
+            }
             const bool all = length == remaining;
             const bool end = all && (!stream.streamed() || stream.streamEnding);
             h2::putFrameHeader(*out_, static_cast<uint32_t>(length), h2::FrameType::Data, end ? h2::kEndStream : 0,
