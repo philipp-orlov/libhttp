@@ -763,8 +763,14 @@ bool TlsStream::flush()
         return false;
     }
     sending_ = true;
-    auto self = shared_from_this();
-    connection_->asyncWrite(outgoing_.data(), static_cast<size_t>(count), [self](IoResult result) {
+    // The connection holds this callback, and the stream holds the connection. That ends with a close, which the timer
+    // makes sure of once the stream's owner is gone: only it holds the stream then, so that a loop that ends lets go.
+    std::weak_ptr<TlsStream> weak = weak_from_this();
+    std::shared_ptr<TlsStream> held = closed_ ? nullptr : shared_from_this();
+    connection_->asyncWrite(outgoing_.data(), static_cast<size_t>(count), [weak, held](IoResult result) {
+        const auto self = weak.lock();
+        if (!self)
+            return;
         self->sending_ = false;
         if (!result.ok) {
             self->fail();
@@ -983,8 +989,10 @@ void TlsStream::linger()
 
 void TlsStream::dropInput()
 {
-    auto self = shared_from_this();
-    connection_->asyncRead(nullptr, 0, [self](IoResult result) {
+    connection_->asyncRead(nullptr, 0, [weak = weak_from_this()](IoResult result) {
+        const auto self = weak.lock();
+        if (!self)
+            return;
         if (result.ok && result.bytes)
             self->dropInput();
         else
