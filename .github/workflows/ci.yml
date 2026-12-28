@@ -48,6 +48,21 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1
         run: ctest --test-dir build --output-on-failure --timeout 300
 
+  # The system's own TLS (SChannel) and the IOCP loop.
+  windows:
+    name: windows schannel
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Configure
+        run: cmake -S . -B build -A x64 -T ClangCL -DHTTP_WITH_SSL=ON -DHTTP_TLS_SCHANNEL=ON -DBUILD_TESTING=ON -DHTTP_BUILD_EXAMPLES=OFF
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 300
+
   # libFuzzer needs Clang; the targets are built with it and run for a fixed time.
   fuzz:
     name: libFuzzer ${{ matrix.target }}

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Both ends of a TLS connection send a large message at the same time, and each reads while it sends. A stream that does
-// not read while its write waits stops here: neither socket takes more bytes.
+// not read while its write waits stops here: neither socket takes more bytes. Then both close, and the loop ends at once.
 
 #include "http/internal/tls_stream.hpp"
 #include "http/io_loop.hpp"
@@ -105,7 +105,8 @@ int main()
 {
     int sockets[2];
     expect(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socket pair");
-    http::IoLoop loop;
+    auto owned = std::make_unique<http::IoLoop>();
+    http::IoLoop& loop = *owned;
     End server, client;
     server.stream = std::make_shared<http::internal::TlsStream>(
         std::make_shared<http::TcpConnection>(loop, sockets[0]), http::internal::makeTlsContextFromPem(kCertificate, kKey, ""));
@@ -153,7 +154,14 @@ int main()
 
     expect(server.done() && client.done(), "both directions finish");
     expect(server.intact && client.intact, "the bytes arrive as sent");
-    server.stream->close();
-    client.stream->close();
+
+    // Streams that close as the loop ends: what they still send, and the timer that waits for it, keep nothing alive.
+    const std::weak_ptr<http::internal::TlsStream> closing[] = {server.stream, client.stream};
+    for (End* end : {&server, &client}) {
+        end->stream->close();
+        end->stream.reset();
+    }
+    owned.reset();
+    expect(closing[0].expired() && closing[1].expired(), "a loop that ends lets go of the streams that are closing");
     std::puts("ok tls_duplex");
 }
