@@ -6,6 +6,8 @@
 #include "http/h2_session.hpp"
 
 #include <deque>
+#include <memory>
+#include <vector>
 
 #include "mini_test.hpp"
 
@@ -148,6 +150,110 @@ TEST(sessionsEnd)
     p.client->request(post("/x", ""), b.handlers());
     CHECK(!p.client->receive(std::string("\xff\xff\xff\x00\x00\x00\x00\x00\x00", 9)));
     CHECK(!b.error.empty() && b.error != "none");
+}
+
+TEST(anAnswerOutlivesItsSession)
+{
+    // The session ends in a task, and a timer of the same round writes to the answer: the stream's memory is another's by
+    // then. (One client got what was meant for another.)
+    Pair a;
+    std::vector<std::shared_ptr<ResponseStream>> streams;
+    a.router.onPost("/map", [&](HttpContext& c, std::function<void()> done) {
+        streams.push_back(std::make_shared<ResponseStream>());
+        c.response().stream = streams.back();
+        done();
+    });
+    a.start();
+    std::string toServer, toClient;
+    auto server = std::make_unique<H2ServerSession>(a.config, a.pool, a.router, a.loop, "test:2",
+                                                    [&](std::string_view data) { toClient += data; });
+    H2ClientSession client([&](std::string_view data) { toServer += data; });
+    Answer first, second;
+    a.client->request(post("/map", "x"), first.handlers());
+    a.run();
+    CHECK_EQ(streams.size(), std::size_t(1));
+    bool drained = false;
+    streams[0]->onDrained([&] { drained = true; });
+    a.loop.post([&] {
+        a.server.reset();
+        a.loop.addTimer(std::chrono::milliseconds(0), [&] {
+            client.request(post("/map", "x"), second.handlers());
+            server->receive(toServer);
+            CHECK(!streams[0]->open());
+            CHECK(!streams[0]->write("for the first one"));
+            CHECK_EQ(streams[0]->bufferedBytes(), std::size_t(0));
+            CHECK(streams[1]->write("for the second"));
+            client.receive(toClient);
+        });
+    });
+    a.loop.addTimer(std::chrono::milliseconds(20), [&] { a.loop.stop(); });
+    a.loop.run();
+    CHECK_EQ(second.body, std::string("for the second"));
+    CHECK(!drained);
+}
+
+TEST(drainedAfterTheSession)
+{
+    Pair p;
+    std::shared_ptr<ResponseStream> stream;
+    bool drained = false;
+    p.router.onPost("/map", [&](HttpContext& c, std::function<void()> done) {
+        stream = std::make_shared<ResponseStream>();
+        stream->onDrained([&] { drained = true; });
+        c.response().stream = stream;
+        done();
+    });
+    p.start();
+    Answer a;
+    p.client->request(post("/map", "x"), a.handlers());
+    p.run();
+    stream->write(std::string(600000, 'x'));
+    CHECK(stream->bufferedBytes() != 0);
+    p.run();
+    CHECK_EQ(stream->bufferedBytes(), std::size_t(0));  // a task that says so waits
+    p.server.reset();
+    p.loop.addTimer(std::chrono::milliseconds(20), [&] { p.loop.stop(); });
+    p.loop.run();
+    CHECK(!drained);
+}
+
+TEST(aHandlerMayEndItsSession)
+{
+    Pair p;
+    std::function<void()> late;
+    p.router.onPost("/end", [&](HttpContext& c, std::function<void()> done) {
+        p.server.reset();
+        c.text("nobody reads it");
+        late = std::move(done);
+    });
+    p.router.onPost("/now", [&](HttpContext&, std::function<void()> done) {
+        p.server.reset();
+        done();
+    });
+    p.router.onPost("/throw", [&](HttpContext&, std::function<void()>) {
+        p.server.reset();
+        throw 1;
+    });
+    p.router.onPost("/fail", [&](HttpContext&, std::function<void()>) { throw 1; });
+    for (const char* path : {"/end", "/now", "/throw"}) {
+        p.start();
+        Answer a;
+        p.client->request(post(path, "x"), a.handlers());
+        std::string sent;
+        sent.swap(p.toServer);
+        H2ServerSession* const session = p.server.get();
+        session->receive(sent);
+        CHECK(!p.server);
+        if (late)
+            std::exchange(late, nullptr)();
+        p.toClient.clear();
+        p.client->lost("gone");
+    }
+    p.start();
+    Answer a;
+    p.client->request(post("/fail", "x"), a.handlers());
+    p.run();
+    CHECK_EQ(a.status, 503);
 }
 
 int main() { return tst::runAll("http_h2_session"); }

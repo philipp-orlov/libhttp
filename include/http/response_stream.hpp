@@ -21,7 +21,7 @@ class ResponseStream
 {
 public:
     // After `done`: false when the peer was gone by then, so that nothing here runs or sends any more.
-    bool open() const { return controlFunction_ != nullptr; }
+    bool open() const { return controlFunction_ != nullptr && !detached_; }
     // False once the answer has ended or its connection is gone.
     bool write(std::string_view data) { return control(Control::Write, data) != 0; }
     // The bytes that wait because the peer reads slower than this side writes.
@@ -56,6 +56,9 @@ public:
     {
         controlFunction_ = std::move(controlFunction);
     }
+    // The connection's side is gone: nothing reaches it from now on. The callbacks stay until releaseCallbacks(), as one of
+    // them may be running.
+    void detach() { detached_ = true; }
     std::function<void()>& drainedCallback() { return onDrained_; }
     std::function<void()>& closeCallback() { return onClose_; }
     void releaseCallbacks()
@@ -68,13 +71,14 @@ public:
 private:
     size_t control(Control what, std::string_view data = {}, int number = 0) const
     {
-        return controlFunction_ ? controlFunction_(what, data, number) : 0;
+        return open() ? controlFunction_(what, data, number) : 0;
     }
 
     std::function<size_t(Control, std::string_view, int)> controlFunction_;
     std::function<void()> onDrained_;
     std::function<void()> onClose_;
     bool failed_ = false;
+    bool detached_ = false;
 };
 
 }  // namespace http

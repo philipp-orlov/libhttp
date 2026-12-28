@@ -718,6 +718,24 @@ void H2ServerConnection::callHandler(H2Stream& stream, const Handler& handler)
 {
     const uint64_t generation = stream.generation;
     H2Stream* const target = &stream;
+    // Counted before the call: the handler itself may end the connection, and call done later.
+    stream.handlerPending = true;
+    ++pendingHandlers_;
+    // The handler has answered, or will not: false when the stream was only kept for it, and is gone now.
+    const auto release = [this, &stream, generation] {
+        if (stream.generation != generation)
+            return false;
+        if (!stream.handlerPending)
+            return stream.active;
+        stream.handlerPending = false;
+        --pendingHandlers_;
+        if (stream.detached) {
+            recycle(stream);
+            host_.h2HandlerReleased();
+            return false;
+        }
+        return stream.active;
+    };
     try {
         // The capture is a pointer and a counter: small enough for std::function to hold without a heap block.
         handler(stream.context, [target, generation]() {
@@ -726,12 +744,10 @@ void H2ServerConnection::callHandler(H2Stream& stream, const Handler& handler)
             } catch (...) {
             }
         });
-        if (stream.generation == generation && stream.active && !stream.headersSent) {
-            stream.handlerPending = true;
-            ++pendingHandlers_;
-        }
+        if (stream.generation == generation && stream.headersSent)
+            release();
     } catch (...) {
-        if (stream.generation == generation && stream.active && !stream.headersSent)
+        if (release() && !stream.headersSent)
             answer(stream, 503);
     }
 }
@@ -1048,7 +1064,8 @@ void H2ServerConnection::bodyDrained(H2Stream& stream)
     const std::shared_ptr<ResponseStream> body = stream.body;
     // From the loop, not inside the writer's own call. (The body is checked first: it is unbound when the stream ends.)
     loop_->tryPost([body, target, generation] {
-        if (body->drainedCallback() && target->generation == generation)
+        // (A detached one: the stream may be freed, with its session.)
+        if (body->open() && body->drainedCallback() && target->generation == generation)
             body->drainedCallback()();
     });
 }
@@ -1116,6 +1133,7 @@ void H2ServerConnection::closeStream(H2Stream& stream)
     }
     if (stream.body) {
         auto body = std::move(stream.body);
+        body->detach(); // at once: the stream can be freed before the task below runs
         if (!stream.streamEnding && body->closeCallback()) {
             try {
                 body->closeCallback()();
