@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -688,7 +689,7 @@ TlsContext makeTlsContextFromPem(const std::string& certificatePem, const std::s
 TlsContext makeTlsContext(const std::string& certificate, const std::string& privateKey)
 {
     auto read = [](const std::string& path) {
-        std::ifstream in(widen(path), std::ios::binary);
+        std::ifstream in(std::filesystem::path(widen(path)), std::ios::binary);
         if (!in)
             badConfiguration();
         std::ostringstream text;
@@ -713,7 +714,7 @@ TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool
 {
     std::ostringstream text;
     if (verifyPeer && !caFile.empty()) {
-        std::ifstream in(widen(caFile), std::ios::binary);
+        std::ifstream in(std::filesystem::path(widen(caFile)), std::ios::binary);
         text << in.rdbuf();
         if (text.str().empty())
             throw std::runtime_error("cannot load the trusted certificates");
@@ -880,8 +881,14 @@ bool TlsStream::flush()
     outgoing_.clear();
     outgoing_.swap(pending);
     sending_ = true;
-    auto self = shared_from_this();
-    connection_->asyncWrite(outgoing_.data(), outgoing_.size(), [self](IoResult result) {
+    // The connection holds this callback, and the stream holds the connection. That ends with a close, which the timer
+    // makes sure of once the stream's owner is gone: only it holds the stream then, so that a loop that ends lets go.
+    std::weak_ptr<TlsStream> weak = weak_from_this();
+    std::shared_ptr<TlsStream> held = closed_ ? nullptr : shared_from_this();
+    connection_->asyncWrite(outgoing_.data(), outgoing_.size(), [weak, held](IoResult result) {
+        const auto self = weak.lock();
+        if (!self)
+            return;
         self->sending_ = false;
         if (!result.ok) {
             self->fail();
@@ -1024,7 +1031,8 @@ void TlsStream::pump(bool reads)
     pumping_ = false;
 }
 
-void TlsStream::fail()
+// (The alert of a failed handshake is not sent: the peer sees the connection close.)
+void TlsStream::fail(bool)
 {
     closed_ = true;
     finishClose();

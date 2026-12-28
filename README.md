@@ -395,7 +395,7 @@ build/http_example_client --http2 -k -n 50 https://127.0.0.1:8081/later   # HTTP
 
 ## Tests
 
-On Windows, `ctest` passes without TLS, with OpenSSL and with SChannel (2026-12-02). The SChannel build runs all TLS tests
+On Windows, `ctest` passes without TLS, with OpenSSL and with SChannel (2026-12-02). CI builds and runs it there with SChannel. The SChannel build runs all TLS tests
 except `http_tls_stream`, which uses OpenSSL as its client (2026-12-11). `tests/tls_pki.hpp` makes the test certificates
 with CNG there. The socket tests take their
 POSIX headers from `tests/windows`. Some checks do not run there: file modes, running out of descriptors, and symbolic
