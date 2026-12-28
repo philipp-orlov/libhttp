@@ -70,6 +70,32 @@ void closeAll(std::vector<int>& sockets)
     sockets.clear();
 }
 
+/// A limit that cannot work is refused, with its name.
+void refusedLimitsTest()
+{
+    const std::pair<const char*, void (*)(http::ServerConfig&)> cases[] = {
+        {"maxConnectionsPerLoop", [](http::ServerConfig& c) { c.maxConnectionsPerLoop = 0; }},
+        {"workerQueueCapacity", [](http::ServerConfig& c) { c.workerQueueCapacity = 0; }},
+        {"reactorTaskCapacity", [](http::ServerConfig& c) { c.reactorTaskCapacity = 0; }},
+        {"reactorTimerCapacity", [](http::ServerConfig& c) { c.reactorTimerCapacity = c.maxConnectionsPerLoop - 1; }},
+        {"maxWebSocketQueuedBytes", [](http::ServerConfig& c) { c.maxWebSocketQueuedBytes = 9; }},
+        {"headerReadTimeoutSeconds", [](http::ServerConfig& c) { c.headerReadTimeoutSeconds = -1; }},
+        {"http2MaxConcurrentStreams", [](http::ServerConfig& c) { c.http2MaxConcurrentStreams = 0; }},
+        {"serverHeader", [](http::ServerConfig& c) { c.serverHeader = "a\r\nb: c"; }},
+    };
+    for (const auto& [name, spoil] : cases) {
+        http::ServerConfig config = baseConfig();
+        spoil(config);
+        std::string message;
+        try {
+            http::Server server(config);
+        } catch (const std::invalid_argument& error) {
+            message = error.what();
+        }
+        expect(message.find("::" + std::string(name) + " ") != std::string::npos, 9, name);
+    }
+}
+
 void limitTests()
 {
     // Per-loop cap: the connection over it is told 503, not just reset.
@@ -242,6 +268,7 @@ int main()
 #if !defined(_WIN32)
     descriptorExhaustionTest();
 #endif
+    refusedLimitsTest();
     limitTests();
     headerDeadlineTest();
     std::puts("limits: per-loop and per-address caps, header deadline, descriptor exhaustion passed");

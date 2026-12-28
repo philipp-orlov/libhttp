@@ -2765,17 +2765,24 @@ Server::Server(ServerConfig config) : config_(std::move(config))
         tls_->challenge = internal::makeAcmeChallenge();
         tls_->context = internal::ServerTls::make(config_, tls_->challenge);
     }
-    if (!config_.maxConnectionsPerLoop || !config_.workerQueueCapacity ||
-        !config_.reactorTaskCapacity ||
-        config_.reactorTimerCapacity < config_.maxConnectionsPerLoop ||
-        config_.maxConnectionsPerLoop > 0xFFFFFFu ||
-        config_.maxBodyBytes > BufferPool::kSizeClasses[BufferPool::kNumClasses - 1] ||
-        config_.maxWebSocketMessageBytes > 16 * 1024 * 1024 ||
-        config_.maxWebSocketQueuedBytes < 10 || config_.headerReadTimeoutSeconds < 0 ||
-        config_.http2MaxConcurrentStreams == 0 ||
-        !isHeaderValue(config_.serverHeader) || !isHeaderValue(config_.corsAllowOrigin)) {
-        throw std::invalid_argument("invalid server resource limits");
-    }
+    const auto require = [](bool fine, const char* message) {
+        if (!fine)
+            throw std::invalid_argument(message);
+    };
+    require(config_.maxConnectionsPerLoop && config_.maxConnectionsPerLoop <= 0xFFFFFFu,
+            "ServerConfig::maxConnectionsPerLoop has to be from 1 to 16777215");
+    require(config_.workerQueueCapacity, "ServerConfig::workerQueueCapacity has to be more than 0");
+    require(config_.reactorTaskCapacity, "ServerConfig::reactorTaskCapacity has to be more than 0");
+    require(config_.reactorTimerCapacity >= config_.maxConnectionsPerLoop,
+            "ServerConfig::reactorTimerCapacity has to be at least maxConnectionsPerLoop: each connection has a timer");
+    require(config_.maxBodyBytes <= BufferPool::kSizeClasses[BufferPool::kNumClasses - 1],
+            "ServerConfig::maxBodyBytes is more than the largest buffer of the pool");
+    require(config_.maxWebSocketMessageBytes <= 16 * 1024 * 1024, "ServerConfig::maxWebSocketMessageBytes is more than 16 MiB");
+    require(config_.maxWebSocketQueuedBytes >= 10, "ServerConfig::maxWebSocketQueuedBytes has to be at least 10");
+    require(config_.headerReadTimeoutSeconds >= 0, "ServerConfig::headerReadTimeoutSeconds is negative");
+    require(config_.http2MaxConcurrentStreams != 0, "ServerConfig::http2MaxConcurrentStreams has to be more than 0");
+    require(isHeaderValue(config_.serverHeader), "ServerConfig::serverHeader has characters that no header can");
+    require(isHeaderValue(config_.corsAllowOrigin), "ServerConfig::corsAllowOrigin has characters that no header can");
     if (config_.ioThreads == 0) {
         unsigned hw = std::thread::hardware_concurrency();
         config_.ioThreads = hw > 0 ? hw : 4;

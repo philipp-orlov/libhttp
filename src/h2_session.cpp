@@ -13,7 +13,7 @@ namespace http
 
 // ---- the server's side --------------------------------------------------------------------------------------------
 
-struct H2ServerSession::Impl : internal::H2ServerHost, std::enable_shared_from_this<Impl>
+struct H2ServerSession::Impl final : internal::H2ServerHost, std::enable_shared_from_this<Impl>
 {
     Impl(const ServerConfig& config, BufferPool& pool, const Router& routes, std::string address, Write writeFunction)
         : router(routes), peerAddress(std::move(address)), write(std::move(writeFunction)), connection(*this, config, pool)

@@ -3,6 +3,7 @@
 
 // http::Client against a server on the same loop, and against a raw socket for what the server does not send
 // (a chunked body, a body up to the close). WebSockets against the server's echo route.
+#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <string>
 #include <thread>
 
@@ -146,6 +148,12 @@ TEST(oneLookupServesManyConnections)
 {
     // Eight requests at once to a name: eight connections, one lookup; later ones use the cached address. ("localhost."
     // goes through the resolver, as "localhost" does not.)
+    addrinfo* found = nullptr;
+    if (::getaddrinfo("localhost.", nullptr, nullptr, &found) != 0) {
+        std::puts("skipped: this machine does not resolve \"localhost.\"");
+        return;
+    }
+    ::freeaddrinfo(found);
     net::IoLoop loop;
     http::ServerConfig config;
     config.host = "127.0.0.1";
