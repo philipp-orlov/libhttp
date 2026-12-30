@@ -1153,4 +1153,21 @@ void WebSocketClient::close(uint16_t code, std::string_view reason) noexcept
     m.abortSocket();  // safe against a thread blocked in receive(): it wakes with Closed
 }
 
+void WebSocketClient::abort() noexcept
+{
+    if (impl_)
+        impl_->abortSocket();
+}
+
+uint16_t WebSocketClient::localPort() const noexcept
+{
+    sockaddr_storage address{};
+    socklen_t size = sizeof(address);
+    if (!isOpen() || ::getsockname(impl_->fd, reinterpret_cast<sockaddr*>(&address), &size) != 0)
+        return 0;
+    if (address.ss_family == AF_INET6)
+        return ntohs(reinterpret_cast<const sockaddr_in6&>(address).sin6_port);
+    return ntohs(reinterpret_cast<const sockaddr_in&>(address).sin_port);
+}
+
 }  // namespace http

@@ -73,6 +73,9 @@ struct ServerConfig
     // (connections spread over ioThreads loops, so the server-wide cap is up
     // to ioThreads times this). 0 = unlimited.
     size_t maxConnectionsPerIp = 0;
+    // Counts all addresses of an IPv6 /64 network as one address for maxConnectionsPerIp. One customer of a provider
+    // has at least such a network, so a limit for each single address stops nobody there.
+    bool ipv6NetworkIsOneIp = false;
     size_t maxWebSocketMessageBytes = 1024 * 1024;
     size_t maxWebSocketQueuedBytes = 4 * 1024 * 1024;
     // The largest buffer a connection keeps between requests, and that an idle pooled Session keeps. Lower it on a
