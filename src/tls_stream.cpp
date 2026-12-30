@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <openssl/err.h>
@@ -78,6 +80,11 @@ int selectProtocol(SSL*, const unsigned char** output, unsigned char* outputLeng
 
     *output = selected;
     return SSL_TLSEXT_ERR_OK;
+}
+
+void lowerCase(std::string& name)
+{
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : char(c); });
 }
 }  // namespace
 
@@ -153,6 +160,8 @@ void offerHttp2(const TlsContext& context)
 struct AcmeChallenge
 {
     TlsContext context;  // read and replaced with std::atomic_load and std::atomic_store
+    std::mutex mutex;
+    std::map<std::string, TlsContext, std::less<>> names;  // in small letters; under the mutex
 
     static constexpr unsigned char kProtocol[] = {10, 'a', 'c', 'm', 'e', '-', 't', 'l', 's', '/', '1'};
 
@@ -170,9 +179,23 @@ struct AcmeChallenge
         // The authority offers this protocol and no other: a list of one, after the list's length.
         if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &data, &size) == 1 &&
             size == 2 + sizeof kProtocol && std::memcmp(data + 2, kProtocol, sizeof kProtocol) == 0)
-            if (const TlsContext context = std::atomic_load(&static_cast<AcmeChallenge*>(self)->context))
+            if (const TlsContext context = std::atomic_load(&static_cast<AcmeChallenge*>(self)->context)) {
+                SSL_set_SSL_CTX(ssl, context.get());
+                return SSL_CLIENT_HELLO_SUCCESS;
+            }
+        // One name: the list's length, the type 0 (a host's name), the name's length.
+        if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &data, &size) == 1 && size > 5 && data[2] == 0 &&
+            (size_t(data[3]) << 8 | data[4]) == size - 5)
+            if (const TlsContext context = static_cast<AcmeChallenge*>(self)->find(std::string(data + 5, data + size)))
                 SSL_set_SSL_CTX(ssl, context.get());
         return SSL_CLIENT_HELLO_SUCCESS;
+    }
+    TlsContext find(std::string name)
+    {
+        lowerCase(name);
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto found = names.find(name);
+        return found == names.end() ? nullptr : found->second;
     }
 };
 
@@ -186,6 +209,19 @@ void setAcmeChallenge(AcmeChallenge& challenge, const std::string& certificatePe
         SSL_CTX_set_alpn_select_cb(context.get(), AcmeChallenge::protocol, nullptr);
     }
     std::atomic_store(&challenge.context, context);
+}
+
+void setNamedCertificate(AcmeChallenge& challenge, std::string name, TlsContext context)
+{
+    lowerCase(name);
+    // Else OpenSSL asks the first context's callback, and TlsConfig::names would decide after all.
+    if (context)
+        SSL_CTX_set_tlsext_servername_callback(context.get(), +[](SSL*, int*, void*) -> int { return SSL_TLSEXT_ERR_OK; });
+    std::lock_guard<std::mutex> lock(challenge.mutex);
+    if (context)
+        challenge.names.insert_or_assign(std::move(name), std::move(context));
+    else
+        challenge.names.erase(name);
 }
 
 TlsContext withAcmeChallenge(const TlsContext& context, std::shared_ptr<AcmeChallenge> challenge)
@@ -1070,6 +1106,7 @@ struct AcmeChallenge
 {};
 std::shared_ptr<AcmeChallenge> makeAcmeChallenge() { return nullptr; }
 void setAcmeChallenge(AcmeChallenge&, const std::string&, const std::string&) {}
+void setNamedCertificate(AcmeChallenge&, std::string, TlsContext) {}
 TlsContext withAcmeChallenge(const TlsContext& context, std::shared_ptr<AcmeChallenge>) { return context; }
 
 std::string_view TlsStream::selectedProtocol() const

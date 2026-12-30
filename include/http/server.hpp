@@ -276,6 +276,10 @@ public:
     /// theirs. The other settings stay. From any thread. Throws std::runtime_error when they are not usable: nothing
     /// changes then.
     void setCertificate(const std::string& certificatePem, const std::string& privateKeyPem);
+    /// The same for the clients that ask for `name` (SNI), before TlsConfig::names; empty texts: they get what the others
+    /// get. For names that come and go while the server runs. The name as it is: "*" means nothing. OpenSSL only: throws
+    /// std::runtime_error elsewhere.
+    void setCertificate(const std::string& name, const std::string& certificatePem, const std::string& privateKeyPem);
     /// The certificate for an ACME authority that checks a name by "tls-alpn-01" (RFC 8737); empty texts end it. From any
     /// thread. OpenSSL only: throws std::runtime_error elsewhere.
     void setAcmeChallenge(const std::string& certificatePem, const std::string& privateKeyPem);

@@ -736,6 +736,7 @@ struct AcmeChallenge
 {};
 std::shared_ptr<AcmeChallenge> makeAcmeChallenge() { return nullptr; }
 void setAcmeChallenge(AcmeChallenge&, const std::string&, const std::string&) {}
+void setNamedCertificate(AcmeChallenge&, std::string, TlsContext) {}
 TlsContext withAcmeChallenge(const TlsContext& context, std::shared_ptr<AcmeChallenge>) { return context; }
 
 TlsContext makeServerTlsContext(const TlsSettings& settings, const std::vector<std::pair<std::string, TlsSettings>>& names)

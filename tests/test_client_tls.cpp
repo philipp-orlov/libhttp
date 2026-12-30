@@ -318,6 +318,74 @@ TEST(aCertificateReplacedWhileServing)
     }
 }
 
+TEST(aRunningServerGetsCertificatesForNames)
+{
+    testsupport::Pki pki;
+    const std::string first = TlsServer::readFile(pki.certificate), second = TlsServer::readFile(pki.otherCertificate);
+    const std::string firstKey = TlsServer::readFile(pki.key), secondKey = TlsServer::readFile(pki.otherKey);
+    for (const bool asSettings : {false, true}) {
+        TlsServer s(pki, true, [&](http::TlsConfig& tls) {
+            if (!asSettings)
+                return;
+            tls.settings.emplace();
+            tls.settings->certificate = first;
+            tls.settings->privateKey = firstKey;
+            tls.names.emplace_back("*.test", *tls.settings);
+        });
+        std::string seen;
+        const auto options = [&](const std::string& name) {
+            http::ClientOptions o;
+            o.tls.emplace();
+            o.tls->ca = first + second;
+            o.tls->protocols = {"h2", "http/1.1"};
+            o.tlsServerName = name;
+            o.checkServer = [&](const std::string&, const std::string& der) {
+                seen = der;
+                return std::string();
+            };
+            return o;
+        };
+        const auto certificateFor = [&](const std::string& name) {
+            http::Client client(s.loop, options(name));
+            CHECK_EQ(s.get(client, "127.0.0.1").status, 200);
+            return seen;
+        };
+        http::Client kept(s.loop, options("own.test"));
+        CHECK_EQ(s.get(kept, "127.0.0.1").status, 200);
+        const std::string plain = seen;
+
+        s.server->setCertificate("Own.Test", second, secondKey);
+        const std::string own = certificateFor("own.test");
+        CHECK(!own.empty() && own != plain);
+        CHECK_EQ(certificateFor("OWN.test"), own);
+        CHECK_EQ(certificateFor("a.own.test"), plain);
+        CHECK_EQ(certificateFor("own.tes"), plain);
+        CHECK_EQ(certificateFor("localhost"), plain);
+        seen.clear();
+        CHECK_EQ(s.get(kept, "127.0.0.1").status, 200);  // on its connection from before
+        CHECK(seen.empty());
+
+        // A key of another certificate changes nothing, and neither does another certificate for the other names.
+        bool refused = false;
+        try {
+            s.server->setCertificate("own.test", first, secondKey);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        CHECK(refused);
+        CHECK_EQ(certificateFor("own.test"), own);
+        s.server->setCertificate(second, secondKey);
+        s.server->setCertificate("own.test", first, firstKey);
+        CHECK_EQ(certificateFor("own.test"), plain);
+        CHECK_EQ(certificateFor("localhost"), own);
+
+        s.server->setCertificate("own.test", "", "");
+        s.server->setCertificate("never.there", "", "");
+        CHECK_EQ(certificateFor("localhost"), own);
+        CHECK_EQ(certificateFor("own.test"), asSettings ? plain : own);  // what TlsConfig::names has, or the first one
+    }
+}
+
 TEST(certificatesByServerName)
 {
     testsupport::Pki pki;
