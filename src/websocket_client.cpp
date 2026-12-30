@@ -144,16 +144,13 @@ bool connectPending(int error)
 #endif
 }
 
+#if !defined(HTTP_WINDOWS)
 void setBlocking(sys::socket_t socket)
 {
-#if defined(HTTP_WINDOWS)
-    u_long off = 0;
-    ::ioctlsocket(socket, FIONBIO, &off);
-#else
     const int flags = ::fcntl(socket, F_GETFL, 0);
     ::fcntl(socket, F_SETFL, flags & ~O_NONBLOCK);
-#endif
 }
+#endif
 
 #if defined(HTTP_WS_CLIENT_OPENSSL) && defined(HTTP_WINDOWS)
 // OpenSSL does not read the Windows certificate store, so the machine's trusted roots are handed over one by one.
@@ -597,6 +594,27 @@ struct WebSocketClient::Impl
             ::shutdown(descriptor, kShutdownBoth);
     }
 
+    // Waits for `events`: 1 or more when they are there, 0 at the deadline, below 0 for an error.
+    int waitSocket(short events, Clock::time_point deadline)
+    {
+        PollFd p{};
+        p.fd = fd;
+        p.events = events;
+#if defined(HTTP_WINDOWS)
+        // WSAPoll sleeps on when another thread shuts the socket down, so each wait is short and looks at `open`.
+        for (;;) {
+            const Clock::time_point until = std::min(deadline, Clock::now() + std::chrono::milliseconds(200));
+            const int ready = pollSockets(&p, 1, millisUntil(until));
+            if (!open)
+                throw WebSocketError(Kind::Closed, "the connection was closed", 0, closeCode ? closeCode : 1006, closeReason);
+            if (ready != 0 || until == deadline)
+                return ready;
+        }
+#else
+        return pollSockets(&p, 1, millisUntil(deadline));
+#endif
+    }
+
     void releaseSocket() noexcept
     {
         open = false;
@@ -666,6 +684,12 @@ struct WebSocketClient::Impl
                 const int error = sys::lastSocketError();
                 if (interrupted(error))
                     continue;
+#if defined(HTTP_WINDOWS)
+                if (sys::wouldBlock(error)) {
+                    waitSocket(POLLOUT, Clock::time_point::max());
+                    continue;
+                }
+#endif
                 abortSocket();
                 throw WebSocketError(Kind::Io, "send failed: " + socketErrorText(error));
             }
@@ -706,11 +730,8 @@ struct WebSocketClient::Impl
         if (secure && tlsPending())
             return readSome();
 #endif
-        PollFd p{};
-        p.fd = fd;
-        p.events = POLLIN;
         for (;;) {
-            const int ready = pollSockets(&p, 1, millisUntil(deadline));
+            const int ready = waitSocket(POLLIN, deadline);
             if (ready < 0) {
                 const int error = sys::lastSocketError();
                 if (interrupted(error))
@@ -922,8 +943,10 @@ void WebSocketClient::connect(std::string_view urlText, const WebSocketClientOpt
             lastError = socketErrorText(sys::lastSocketError());
         }
         if (rc == 0) {
+#if !defined(HTTP_WINDOWS)  // there, abortSocket() does not wake a blocking send
             if (!url.secure)
                 setBlocking(s);  // TLS keeps the socket non-blocking
+#endif
             fd = s;
         } else {
             sys::closeSocket(s);
