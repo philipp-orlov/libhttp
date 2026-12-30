@@ -2795,13 +2795,13 @@ Server::Server(ServerConfig config) : config_(std::move(config))
     headTailClose_ = "Connection: close\r\n" + tail;
 }
 
-void Server::setCertificate(const std::string& certificatePem, const std::string& privateKeyPem)
+namespace {
+/// What makes the TLS context, with another certificate.
+ServerConfig withCertificate(const ServerConfig& old, const std::string& certificatePem, const std::string& privateKeyPem)
 {
-    if (!tls_)
-        throw std::runtime_error("the server has no TLS listener");
     ServerConfig config;
-    config.http2 = config_.http2;
-    config.tls = config_.tls;
+    config.http2 = old.http2;
+    config.tls = old.tls;
     TlsConfig& tls = *config.tls;
     tls.certificateFile.clear();
     tls.privateKeyFile.clear();
@@ -2812,7 +2812,29 @@ void Server::setCertificate(const std::string& certificatePem, const std::string
         tls.certificatePem = certificatePem;
         tls.privateKeyPem = privateKeyPem;
     }
-    std::atomic_store(&tls_->context, internal::ServerTls::make(config, tls_->challenge));
+    return config;
+}
+}  // namespace
+
+void Server::setCertificate(const std::string& certificatePem, const std::string& privateKeyPem)
+{
+    if (!tls_)
+        throw std::runtime_error("the server has no TLS listener");
+    std::atomic_store(&tls_->context,
+                      internal::ServerTls::make(withCertificate(config_, certificatePem, privateKeyPem), tls_->challenge));
+}
+
+void Server::setCertificate(const std::string& name, const std::string& certificatePem, const std::string& privateKeyPem)
+{
+    if (!tls_ || !tls_->challenge)
+        throw std::runtime_error("the server cannot have certificates by name");
+    internal::TlsContext context;
+    if (!certificatePem.empty()) {
+        ServerConfig config = withCertificate(config_, certificatePem, privateKeyPem);
+        config.tls->names.clear();
+        context = internal::ServerTls::make(config, nullptr);
+    }
+    internal::setNamedCertificate(*tls_->challenge, name, std::move(context));
 }
 
 void Server::setAcmeChallenge(const std::string& certificatePem, const std::string& privateKeyPem)

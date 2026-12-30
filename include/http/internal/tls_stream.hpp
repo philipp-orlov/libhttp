@@ -47,12 +47,15 @@ TlsContext makeServerTlsContext(const TlsSettings& settings,
 /// A server context offers "h2" in ALPN before "http/1.1" (without TLS, this does nothing).
 void offerHttp2(const TlsContext& context);
 
-/// The certificate that proves a name to an ACME authority (RFC 8737), shared by a server's contexts; none at first.
+/// The certificate that proves a name to an ACME authority (RFC 8737), and those for single names, shared by a server's
+/// contexts; none at first.
 struct AcmeChallenge;
 std::shared_ptr<AcmeChallenge> makeAcmeChallenge();
 /// Empty texts: there is none any more. From any thread.
 void setAcmeChallenge(AcmeChallenge& challenge, const std::string& certificatePem, const std::string& privateKeyPem);
-/// `context`, which shows clients that ask for the protocol "acme-tls/1" that certificate instead.
+/// For the clients that ask for this name; null: there is none any more. From any thread.
+void setNamedCertificate(AcmeChallenge& challenge, std::string name, TlsContext context);
+/// `context`, which shows clients that ask for the protocol "acme-tls/1", or for one of the names, those instead.
 TlsContext withAcmeChallenge(const TlsContext& context, std::shared_ptr<AcmeChallenge> challenge);
 
 #if defined(HTTP_TLS_SCHANNEL)
