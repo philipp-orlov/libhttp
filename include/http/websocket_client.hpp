@@ -123,8 +123,15 @@ public:
     // True when the server's Close frame, or the end of the stream, is already
     // waiting (non-blocking; data that is not a close does not matter).
     bool peerClosed();
-    // Sends a Close frame (best effort), then closes the socket.
+    // Sends a Close frame (best effort), then closes the socket. When the peer does not read, this waits for it.
     void close(uint16_t code = 1000, std::string_view reason = {}) noexcept;
+    // Ends the connection at once, without a Close frame. It never waits, and any thread may call it after connect()
+    // has returned: a receive() or a send that waits in another thread throws.
+    void abort() noexcept;
+
+    // The port of this end of the connection, 0 when there is none: with the port of the server, it finds the
+    // connection in the tables of the system.
+    uint16_t localPort() const noexcept;
 
 private:
     struct Impl;

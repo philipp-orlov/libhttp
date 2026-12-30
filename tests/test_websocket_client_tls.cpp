@@ -10,7 +10,9 @@
 #include "test_support.hpp"
 #include "tls_pki.hpp"
 
+#include <atomic>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -164,6 +166,42 @@ int main()
         }
         expect(closed, "the server's close code and reason arrive over TLS");
         expect(!client.isOpen() && client.peerClosed(), "closed afterwards");
+    }
+    {  // abort() wakes a receive() and a send that wait for a server that does not read
+        std::promise<void> over;
+        s.server->onWebSocket("/stuck", [held = over.get_future().share()](std::shared_ptr<http::WebSocketConnection> c) {
+            c->onMessage([held](std::string_view, bool) { held.wait(); });
+        });
+        WebSocketClient client;
+        std::string stuck = s.url();
+        client.connect(stuck.replace(stuck.rfind("/echo"), 5, "/stuck"), trusted);
+        expect(client.localPort() != 0, "the port of this end");
+        const auto fails = [](const std::function<void()>& call) {
+            try {
+                call();
+            } catch (const WebSocketError&) {
+                return true;
+            }
+            return false;
+        };
+        std::atomic<int> sent{0};
+        auto reader = std::async(std::launch::async, [&] { return fails([&] { client.receive(forever); }); });
+        auto writer = std::async(std::launch::async, [&] {
+            const std::string block(1 << 20, 'x');
+            return fails([&] {
+                for (;; ++sent)
+                    client.sendBinary(block.data(), block.size());
+            });
+        });
+        for (int before = -1; before != sent;) {  // the writer waits when nothing more went for some time
+            before = sent;
+            std::this_thread::sleep_for(300ms);
+        }
+        expect(reader.wait_for(0ms) == std::future_status::timeout && writer.wait_for(0ms) == std::future_status::timeout, "both wait");
+        client.abort();
+        expect(reader.wait_for(5s) == std::future_status::ready && reader.get(), "receive() wakes over TLS");
+        expect(writer.wait_for(5s) == std::future_status::ready && writer.get(), "a send wakes over TLS");
+        over.set_value();
     }
     {  // peerClosed notices an end of stream without a read
         WebSocketClient client;

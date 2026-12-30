@@ -390,6 +390,58 @@ void warmAllocations()
     expect(g_news.load() == 0, "no heap allocation per message once warm");
 #endif
 }
+// abort() wakes a receive() and a send that wait for a peer that does nothing, and never waits itself.
+void abortWakesBoth()
+{
+    std::promise<void> over;
+    std::promise<uint16_t> seen;
+    RawServer server([&](int fd) {  // it stays open, and nobody reads from it
+        sockaddr_in peer{};
+        socklen_t size = sizeof(peer);
+        ::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size);
+        seen.set_value(ntohs(peer.sin_port));
+        over.get_future().wait();
+    });
+    WebSocketClient client;
+    expect(client.localPort() == 0, "no port before connect()");
+    client.abort();  // nothing to end
+    client.connect(url(server.port));
+    expect(client.localPort() != 0 && client.localPort() == seen.get_future().get(), "the port that the server sees");
+    const auto failsWith = [](const std::function<void()>& call) {
+        try {
+            call();
+        } catch (const WebSocketError&) {
+            return true;
+        }
+        return false;
+    };
+    auto reader = std::async(std::launch::async, [&] { return failsWith([&] { client.receive(forever); }); });
+    std::atomic<int> sent{0};
+    auto writer = std::async(std::launch::async, [&] {
+        const std::string block(1 << 20, 'x');
+        return failsWith([&] {
+            for (;; ++sent)
+                client.sendBinary(block.data(), block.size());
+        });
+    });
+    // The writer waits when nothing more went for some time.
+    for (int before = -1; before != sent;) {
+        before = sent;
+        std::this_thread::sleep_for(300ms);
+    }
+    expect(reader.wait_for(0ms) == std::future_status::timeout && writer.wait_for(0ms) == std::future_status::timeout,
+           "both wait");
+    const auto start = std::chrono::steady_clock::now();
+    client.abort();
+    expect(std::chrono::steady_clock::now() - start < 100ms, "abort() does not wait");
+    expect(reader.wait_for(5s) == std::future_status::ready && reader.get(), "receive() wakes");
+    expect(writer.wait_for(5s) == std::future_status::ready && writer.get(), "a send wakes");
+    expect(!client.isOpen() && client.localPort() == 0, "closed after abort()");
+    client.abort();
+    client.close();
+    over.set_value();
+}
+
 }  // namespace
 
 int main()
@@ -401,7 +453,7 @@ int main()
     } steps[] = {{"urls", urls}, {"echoSizes", echoSizes}, {"handshakeRefusals", handshakeRefusals},
                  {"timeoutsAndPings", timeoutsAndPings}, {"closeCodes", closeCodes},
                  {"sendFromAnotherThread", sendFromAnotherThread}, {"fragmentsPingsAndCloses", fragmentsPingsAndCloses},
-                 {"warmAllocations", warmAllocations}};
+                 {"abortWakesBoth", abortWakesBoth}, {"warmAllocations", warmAllocations}};
     for (const Step& step : steps) {
         try {
             step.run();

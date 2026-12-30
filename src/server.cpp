@@ -24,6 +24,7 @@
 #include "http/http_parser.hpp"
 #include "http/logger.hpp"
 #include "http/websocket.hpp"
+#include "http/internal/ipv6_network.hpp"
 #include "http/internal/tls_stream.hpp"
 
 namespace http {
@@ -3050,6 +3051,8 @@ void Server::handleAccept(size_t index, socket_t fd, bool tls)
             // "host:port": the host is everything before the last colon.
             const std::string& peer = tcp->peerAddress();
             peerIp = peer.substr(0, peer.rfind(':'));
+            if (config_.ipv6NetworkIsOneIp)
+                peerIp = internal::ipv6Network(std::move(peerIp));
             size_t& count = pool.perIp[peerIp];
             if (count >= config_.maxConnectionsPerIp) {
                 peerIp.clear();
