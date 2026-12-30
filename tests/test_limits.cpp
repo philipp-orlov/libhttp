@@ -165,7 +165,7 @@ int connectTo6(uint16_t port, const char* from = nullptr)
         return -1;
     }
     timeval timeout{3, 0};
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     return socket;
 }
 
