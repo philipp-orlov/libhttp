@@ -41,6 +41,9 @@ option(HTTP_TLS_SCHANNEL "Windows: TLS on SChannel instead of OpenSSL" OFF)
 # go to the kernel in one syscall (see src/platform/linux/io_loop_uring.cpp).
 option(HTTP_WITH_IO_URING "Use io_uring instead of epoll on Linux (needs liburing)" OFF)
 
+# The blocking http::WebSocketClient. http::Client, on a loop, has WebSockets without it. The tests need it.
+option(HTTP_WITH_SYNC_WS_CLIENT "Build the blocking WebSocketClient" ON)
+
 set(HTTP_SOURCES
     src/memory_pool.cpp
     src/logger.cpp
@@ -55,11 +58,13 @@ set(HTTP_SOURCES
     src/route_pattern.cpp
     src/static_files.cpp
     src/websocket.cpp
-    src/websocket_client.cpp
     src/thread_pool.cpp
     src/server.cpp
 )
 list(APPEND HTTP_SOURCES src/client.cpp)  # on libnet's TcpConnect and TcpConnection
+if(HTTP_WITH_SYNC_WS_CLIENT OR HTTP_BUILD_TESTS)
+    list(APPEND HTTP_SOURCES src/websocket_client.cpp)
+endif()
 list(APPEND HTTP_SOURCES src/dns.cpp)
 
 # libcore supplies libbase (base64, UTF-8, SHA-1) and libjson: the git submodule in deps/ by default, ignored when the
