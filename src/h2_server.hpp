@@ -122,6 +122,8 @@ public:
 
     size_t pendingHandlers() const { return pendingHandlers_; }
     size_t activeStreams() const { return active_.size(); }
+    /// No stream is open and no header block is half read: trim(0) loses nothing.
+    bool idle() const { return active_.empty() && !continuationStream_; }
     /// The output is large: stop reading until the socket has taken it.
     bool backlogged() const { return out_ && out_->size() > kReadPauseBytes; }
     /// The GOAWAY is out and no stream is left.

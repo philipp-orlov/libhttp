@@ -513,14 +513,14 @@ public:
             closeAndCleanup();
     }
 
-    // From the loop's idle sweep (ServerConfig::idleTrimSeconds): a WebSocket
-    // connection that has carried nothing since the last sweep, with nothing
-    // half read or half written, gives back every buffer it holds and what the
-    // upgrade request left behind. A connection that is busy keeps them, so
-    // its steady state still allocates nothing.
+    // From the loop's idle sweep (ServerConfig::idleTrimSeconds): a connection
+    // that has carried nothing since the last sweep, with no request at work
+    // and nothing half read or half written, gives back every buffer it holds
+    // and what its last request left behind. A connection that is busy keeps
+    // them, so its steady state still allocates nothing.
     void trimIfIdle()
     {
-        if (!isWebSocket_ || closing_ || !connection_)
+        if (isRaw_ || isStreaming_ || closing_ || !connection_)
             return;
         if (active_) {
             active_ = false;
@@ -529,6 +529,11 @@ public:
         if (trimmed_ || writeInFlight_ || !writeData_.empty() || !outFrames_.empty() ||
             !readBuffer_.empty() || webSocketHasPendingMessage_)
             return;
+        if (!isWebSocket_ && (requestStarted_ || handlerPending_ || processing_ || bodyStream_ || hasLargeBody() ||
+                              !pendingWrite_.empty() || afterFlush_ != AfterFlush::None || (isH2_ && !h2_->idle())))
+            return;
+        if (isH2_)
+            h2_->trim(0);
         std::string().swap(writeData_);
         std::string().swap(pendingWrite_);
         std::string().swap(largeBody_);

@@ -23,6 +23,11 @@ std::atomic<bool> allocatorFrozen{false};
 // Blocks at least this large give their pages back when released.
 constexpr size_t kDiscardBlockBytes = 1024 * 1024;
 
+// The smaller blocks, of this size and up, go back when a burst is over: none of them is lent, and more than
+// kDiscardIdleBytes of them was.
+constexpr size_t kDiscardIdleBlockBytes = 64 * 1024;
+constexpr size_t kDiscardIdleBytes = 4 * 1024 * 1024;
+
 // How many classes above its own a request may borrow from.
 constexpr size_t kMaxBorrowClasses = 4;
 
@@ -165,6 +170,7 @@ void* SlabPool::acquire()
         throw std::logic_error("corrupt buffer pool free list");
     }
     in_use_[index / 64] |= mask;
+    peak_ = std::max(peak_, ++lent_);
     free_list_ = node->next;
     return node;
 }
@@ -186,10 +192,18 @@ void SlabPool::release(void* p) noexcept
     }
     in_use_[index / 64] &= ~mask;
     free_list_ = new (p) FreeNode{free_list_, index};
+    --lent_;
     // A large block goes back to the OS, except the page holding the free-list node, so one big upload does not pin
     // its size in RSS for the life of the process. Custom allocators may not hand out anonymous memory: left alone.
     if (block_size_ >= kDiscardBlockBytes && !g_customAllocate)
         sys::vmDiscard(static_cast<unsigned char*>(p) + sizeof(FreeNode), block_size_ - sizeof(FreeNode));
+    else if (!lent_ && block_size_ >= kDiscardIdleBlockBytes && peak_ * block_size_ > kDiscardIdleBytes && !g_customAllocate) {
+        // The blocks last used are the first of the list: `peak_` of them hold pages.
+        FreeNode* node = free_list_;
+        for (; node && peak_; node = node->next, --peak_)
+            sys::vmDiscard(reinterpret_cast<unsigned char*>(node) + sizeof(FreeNode), block_size_ - sizeof(FreeNode));
+        peak_ = 0;
+    }
 }
 
 size_t SlabPool::blockIndex(const void* pointer) const noexcept

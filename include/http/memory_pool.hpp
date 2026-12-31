@@ -60,6 +60,10 @@ private:
     // block's slab by binary search.
     std::vector<std::pair<uintptr_t, size_t>> slabsByAddress_;
     std::vector<uint64_t> in_use_;
+    // Blocks lent out, and the most at once since every page was last given
+    // back: what the pages in memory come to while no block is lent.
+    size_t lent_ = 0;
+    size_t peak_ = 0;
 };
 
 // A pool's leases (Buffers) may outlive the BufferPool object: the state

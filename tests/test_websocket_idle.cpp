@@ -170,6 +170,46 @@ void idleSweepKeepsConnectionsWorking()
     ::close(socket);
 }
 
+void idleSweepKeepsHttpConnectionsWorking()
+{
+    http::ServerConfig config;
+    config.ioThreads = 1;
+    config.idleTrimSeconds = 1;
+    Fixture f(config);
+    f.server->onPost("/echo", [](http::HttpContext& c) { c.response().body.assign(c.request().body.view()); });
+    f.start(f.config.port);
+    const int socket = connectTo(f.config.port);
+    const auto answer = [socket] {
+        std::string head;
+        char c;
+        while (head.find("\r\n\r\n") == std::string::npos && ::recv(socket, &c, 1, 0) == 1)
+            head.push_back(c);
+        const size_t at = head.find("Content-Length: ");
+        std::string body(at == std::string::npos ? 0 : std::stoul(head.substr(at + 16)), '\0');
+        for (size_t got = 0; got < body.size();) {
+            const ssize_t n = ::recv(socket, body.data() + got, body.size() - got, 0);
+            if (n <= 0)
+                break;
+            got += size_t(n);
+        }
+        return body;
+    };
+    for (int round = 0; round < 3; ++round) {
+        const std::string body = pattern(70000, static_cast<unsigned>(round));
+        const std::string request = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 70000\r\n\r\n" + body;
+        // The second is half sent when the sweeps run, in its body; the third in its head.
+        const size_t first = round == 1 ? 30000 : round == 2 ? 20 : request.size();
+        sendAll(socket, request.substr(0, first));
+        if (first < request.size()) {
+            std::this_thread::sleep_for(2500ms);
+            sendAll(socket, request.substr(first));
+        }
+        expect(answer() == body, "an answer whole around idle sweeps");
+        std::this_thread::sleep_for(2500ms);  // two sweeps: the first sees it busy, the second trims
+    }
+    ::close(socket);
+}
+
 void pooledFrameQueueGrowsInOrder()
 {
     http::ServerConfig config;
@@ -310,7 +350,10 @@ void tlsSendFromAnotherConnectionsHandlerKeepsBytes(bool aOverTls)
 
 int main()
 {
+    // (Both mostly wait.)
+    std::thread http(idleSweepKeepsHttpConnectionsWorking);
     idleSweepKeepsConnectionsWorking();
+    http.join();
     std::puts("ok idle_sweep_keeps_connections_working");
     pooledFrameQueueGrowsInOrder();
     std::puts("ok pooled_frame_queue_grows_in_order");

@@ -108,6 +108,35 @@ struct Conn
     }
 };
 
+/// Bytes read and not parsed yet. What is parsed goes when more arrives and it is half of what is held, so taking the
+/// parts of a large read one by one moves nothing. The views stay good until the next `append`.
+class Unread
+{
+public:
+    std::string_view view() const { return std::string_view(bytes_).substr(at_); }
+    const char* data() const { return bytes_.data() + at_; }
+    std::size_t size() const { return bytes_.size() - at_; }
+    bool empty() const { return at_ == bytes_.size(); }
+    void append(const unsigned char* data, std::size_t size)
+    {
+        if (at_ && at_ >= bytes_.size() / 2) {
+            bytes_.erase(0, at_);
+            at_ = 0;
+        }
+        bytes_.append(reinterpret_cast<const char*>(data), size);
+    }
+    void consume(std::size_t size) { at_ += size; }
+    void clear()
+    {
+        bytes_.clear();
+        at_ = 0;
+    }
+
+private:
+    std::string bytes_;
+    std::size_t at_ = 0;
+};
+
 struct Exchange
 {
     std::uint64_t id = 0;
@@ -115,7 +144,7 @@ struct Exchange
     ClientHandlers handlers;
     std::shared_ptr<Conn> conn;
     std::string out;  ///< the bytes being written; alive until the write completes
-    std::string in;   ///< bytes read and not parsed yet
+    Unread in;
     enum class Body : std::uint8_t { None, Length, Chunked, UntilClose } body = Body::None;
     enum class Stage : std::uint8_t { Waiting, Connecting, Head, Body, Done } stage = Stage::Waiting;
     std::uint64_t remaining = 0;  ///< of the Content-Length, or of the current chunk
@@ -155,7 +184,7 @@ struct H2Session
     std::uint32_t peerMaxFrame = h2::kDefaultMaxFrameSize;
     std::int64_t sendWindow = h2::kDefaultWindow;
     std::uint64_t unacknowledged = 0;
-    std::string in;
+    Unread in;
     std::string out;      ///< frames queued behind the write in flight
     std::string writing;  ///< the frames being written
     std::string headerBlock;
@@ -508,6 +537,9 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             out += r.keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
         out += "\r\n";
         out += r.body;
+        // Sent again only when a connection used before turns out closed (connectionFailed).
+        if (!e->conn->reused)
+            std::string().swap(e->request.body);
         e->keepConnection = r.keepAlive;
         e->stage = Exchange::Stage::Head;
         e->in.clear();
@@ -550,7 +582,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                 return;
             }
             ex->gotBytes = true;
-            ex->in.append(reinterpret_cast<const char*>(res.data), res.bytes);
+            ex->in.append(res.data, res.bytes);
             if (!self->parse(ex))
                 return;
             if (ex->stage != Exchange::Stage::Done)
@@ -563,7 +595,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
     {
         const std::uint64_t id = e->id;
         if (e->stage == Exchange::Stage::Head) {
-            const std::size_t end = e->in.find("\r\n\r\n");
+            const std::size_t end = e->in.view().find("\r\n\r\n");
             if (end == std::string::npos) {
                 if (e->in.size() > 64 * 1024) {
                     fail(id, EPROTO, "The response head is too large", true);
@@ -609,13 +641,13 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                 pos = next + 2;
             }
             if (e->webSocket) {
-                e->in.erase(0, end + 4);
+                e->in.consume(end + 4);
                 upgraded(e, std::move(head));
                 return false;
             }
             if (head.status >= 100 && head.status < 200 && head.status != 101) {
                 // An interim answer (100 Continue): the real one follows.
-                e->in.erase(0, end + 4);
+                e->in.consume(end + 4);
                 return parse(e);
             }
             if (containsTokenNoCase(connection, "close") || (http10 && !containsTokenNoCase(connection, "keep-alive")))
@@ -633,7 +665,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                 e->keepConnection = false;
             }
             // The views above point into the head: it goes only now.
-            e->in.erase(0, end + 4);
+            e->in.consume(end + 4);
             e->stage = Exchange::Stage::Body;
             fillTlsInfo(head, e->conn);
             if (e->handlers.onHead)
@@ -654,7 +686,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                     deliver(e, std::string_view(e->in.data(), n));
                     if (exchanges.find(id) == exchanges.end())
                         return false;
-                    e->in.erase(0, n);
+                    e->in.consume(n);
                     e->remaining -= n;
                 }
                 if (e->remaining == 0) {
@@ -665,7 +697,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             }
             case Exchange::Body::UntilClose:
                 if (!e->in.empty()) {
-                    deliver(e, e->in);
+                    deliver(e, e->in.view());
                     if (exchanges.find(id) == exchanges.end())
                         return false;
                     e->in.clear();
@@ -674,23 +706,23 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             case Exchange::Body::Chunked:
                 for (;;) {
                     if (!e->inChunkData) {
-                        const std::size_t lineEnd = e->in.find("\r\n");
+                        const std::size_t lineEnd = e->in.view().find("\r\n");
                         if (lineEnd == std::string::npos)
                             return true;
-                        const std::uint64_t size = std::strtoull(e->in.c_str(), nullptr, 16);
+                        const std::uint64_t size = std::strtoull(e->in.data(), nullptr, 16);
                         if (size == 0) {
                             // The last chunk, then trailers up to an empty line.
-                            const bool noTrailers = e->in.compare(lineEnd + 2, 2, "\r\n") == 0;
-                            const std::size_t trailersEnd = e->in.find("\r\n\r\n", lineEnd);
+                            const bool noTrailers = e->in.view().compare(lineEnd + 2, 2, "\r\n") == 0;
+                            const std::size_t trailersEnd = e->in.view().find("\r\n\r\n", lineEnd);
                             if (!noTrailers && trailersEnd == std::string::npos)
                                 return true;
-                            e->in.erase(0, noTrailers ? lineEnd + 4 : trailersEnd + 4);
+                            e->in.consume(noTrailers ? lineEnd + 4 : trailersEnd + 4);
                             finish(e);
                             return false;
                         }
                         e->remaining = size;
                         e->inChunkData = true;
-                        e->in.erase(0, lineEnd + 2);
+                        e->in.consume(lineEnd + 2);
                     }
                     if (e->in.empty())
                         return true;
@@ -698,13 +730,13 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                     deliver(e, std::string_view(e->in.data(), n));
                     if (exchanges.find(id) == exchanges.end())
                         return false;
-                    e->in.erase(0, n);
+                    e->in.consume(n);
                     e->remaining -= n;
                     if (e->remaining > 0)
                         return true;
                     if (e->in.size() < 2)
                         return true;  // the CRLF after the data comes with the next read
-                    e->in.erase(0, 2);
+                    e->in.consume(2);
                     e->inChunkData = false;
                 }
             case Exchange::Body::None: break;
@@ -883,7 +915,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                 self->sessionLost(session, res.ok ? ECONNRESET : (res.errorCode ? res.errorCode : ECONNRESET));
                 return;
             }
-            session->in.append(reinterpret_cast<const char*>(res.data), res.bytes);
+            session->in.append(res.data, res.bytes);
             if (self->sessionFrames(session)) {
                 self->flushSession(session);
                 self->readSession(session);
@@ -906,9 +938,8 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             at += h2::kFrameHeaderSize + frame.length;
             if (!sessionFrame(s, frame, payload))
                 return false;
-            bytes = reinterpret_cast<const unsigned char*>(s->in.data());  // (a handler cannot touch `in`, but be safe)
         }
-        s->in.erase(0, at);
+        s->in.consume(at);
         return true;
     }
 
@@ -1279,7 +1310,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
         std::shared_ptr<Conn> conn;
         ClientWebSocketHandlers handlers;
         std::size_t maxMessageBytes = 0;
-        std::string in;        ///< bytes read and not parsed yet
+        Unread in;
         std::string message;   ///< the fragments of a message so far
         bool messageBinary = false;
         bool inMessage = false;
@@ -1381,7 +1412,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                 self->endSocket(sock, sock->closeSent && sock->closeCode != 1005 ? sock->closeCode : 1006, sock->closeReason);
                 return;
             }
-            sock->in.append(reinterpret_cast<const char*>(res.data), res.bytes);
+            sock->in.append(res.data, res.bytes);
             if (self->frames(sock))
                 self->readSocket(sock);
         });
@@ -1394,7 +1425,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
             if (s->paused && !s->closeSent)
                 return true;
             WsFrameHeader h;
-            if (!tryParseFrameHeader(s->in, h))
+            if (!tryParseFrameHeader(s->in.view(), h))
                 return true;
             if (h.masked) {
                 protocolError(s, 1002, "masked frame from the server");
@@ -1483,7 +1514,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl>
                     protocolError(s, 1002, "unknown opcode");
                     return false;
             }
-            s->in.erase(0, h.headerSize + std::size_t(h.payloadLen));
+            s->in.consume(h.headerSize + std::size_t(h.payloadLen));
         }
     }
 
@@ -1895,8 +1926,8 @@ bool Client::webSocketSend(std::uint64_t id, std::string_view data, bool binary)
         return false;
     Impl::Socket& s = *it->second;
     const WsOpcode opcode = binary ? WsOpcode::Binary : WsOpcode::Text;
-    if (!s.writing.empty() || !s.out.empty() || !s.conn) {
-        // Behind the write in flight, which sends the queue when it completes.
+    if (!s.writing.empty() || !s.out.empty() || !s.conn || s.conn->tls) {
+        // Behind the write in flight, which sends the queue when it completes. (TLS takes nothing at once.)
         impl_->appendMasked(opcode, data, s.out);
         if (s.writing.empty())
             impl_->flushSocket(it->second);
