@@ -26,6 +26,8 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+
+#include "http/internal/default_roots.hpp"
 #define HTTP_WS_CLIENT_TLS 1
 #define HTTP_WS_CLIENT_OPENSSL 1
 #endif
@@ -348,7 +350,7 @@ struct WebSocketClient::Impl
             const int loaded = options.caFile.empty() ? (loadWindowsRoots(sslContext) > 0 ? 1 : 0)
                                                       : SSL_CTX_load_verify_locations(sslContext, options.caFile.c_str(), nullptr);
 #else
-            const int loaded = options.caFile.empty() ? SSL_CTX_set_default_verify_paths(sslContext)
+            const int loaded = options.caFile.empty() ? internal::loadDefaultRoots(sslContext)
                                                       : SSL_CTX_load_verify_locations(sslContext, options.caFile.c_str(), nullptr);
 #endif
             if (loaded != 1)

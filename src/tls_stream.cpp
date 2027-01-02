@@ -24,6 +24,8 @@
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
 
+#include "http/internal/default_roots.hpp"
+
 namespace http::internal {
 namespace {
 constexpr size_t kPlaintextBytes = 16384;
@@ -386,7 +388,7 @@ void applySettings(SSL_CTX* context, const TlsSettings& settings)
         // (A text with no certificate in it: nobody is trusted.)
         if (!settings.ca.empty())
             addAuthorities(store, settings.ca);
-        else if (SSL_CTX_set_default_verify_paths(context) != 1)
+        else if (loadDefaultRoots(context) != 1)
             throw std::runtime_error("cannot load the trusted certificates");
     }
     if (!settings.extraCa.empty())
@@ -650,7 +652,7 @@ TlsContext makeClientTlsContext(bool verifyPeer, const std::string& caFile, bool
         SSL_CTX_set_alpn_protos(context.get(), kHttp2AndHttp11 + 3, sizeof kHttp2AndHttp11 - 3);
     if (verifyPeer) {
         SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
-        const int loaded = caFile.empty() ? SSL_CTX_set_default_verify_paths(context.get())
+        const int loaded = caFile.empty() ? loadDefaultRoots(context.get())
                                           : SSL_CTX_load_verify_locations(context.get(), caFile.c_str(), nullptr);
         if (loaded != 1)
             throw std::runtime_error("cannot load the trusted certificates");
